@@ -6,10 +6,12 @@ import os
 import threading
 import time
 
-# Suppress TensorFlow and MediaPipe/glog noise before any imports
-os.environ["TF_CPP_MIN_LOG_LEVEL"]    = "3"   # hides INFO + WARNING from TF C++ layer
-os.environ["GLOG_minloglevel"]         = "3"   # hides MediaPipe glog warnings
-os.environ["TF_ENABLE_ONEDNN_OPTS"]   = "0"   # suppresses oneDNN info messages
+# ---------------------------------------------------------
+# Suppress noisy C++ logs from TensorFlow and MediaPipe
+# ---------------------------------------------------------
+os.environ["TF_CPP_MIN_LOG_LEVEL"]  = "3"   # Hides INFO and WARNING
+os.environ["GLOG_minloglevel"]       = "3"   # Hides MediaPipe glog warnings
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"   # Suppresses oneDNN messages
 
 import av
 import cv2
@@ -17,7 +19,8 @@ import numpy as np
 import pyautogui
 import streamlit as st
 import tensorflow as tf
-tf.get_logger().setLevel("ERROR")     # silence TF Python logger too
+tf.get_logger().setLevel("ERROR")
+
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
@@ -32,25 +35,25 @@ from streamlit_webrtc import (
 # PyAutoGUI Safety Settings
 # ---------------------------------------------------------
 pyautogui.FAILSAFE = True
-pyautogui.PAUSE = 0.05
+pyautogui.PAUSE    = 0.05
 
 # ---------------------------------------------------------
-# Tunable Thresholds (all in one place)
+# Tunable Thresholds & Constants
 # ---------------------------------------------------------
-BUFFER_SIZE             = 37       # LSTM window size (frames)
+BUFFER_SIZE             = 37       # Frames in LSTM sequence
 NUM_LANDMARKS           = 21
-NUM_COORDS              = 63       # 21 * 3 (x, y, z)
+NUM_COORDS              = 63       # 21 landmarks * 3 (x, y, z)
 
-STEP_FRAMES             = 10      # Classify every N frames
-PALM_HOLD_SECONDS       = 0.5     # Hold open palm this long to activate
-LISTEN_WINDOW_SECONDS   = 8.0     # Listening window duration (s)
-MIN_MOTION_VELOCITY     = 0.005   # Skip classification below this velocity
-SWIPE_AXIS_RATIO        = 0.6     # Min directional ratio for swipe acceptance
-CONFIDENCE_THRESHOLD    = 0.70    # Min confidence to confirm a gesture
-SMOOTHING_VOTES         = 3       # Consecutive matching windows required
-ACTION_COOLDOWN         = 0.8     # Seconds between executed actions
-NO_HAND_RESET_FRAMES    = 5       # Frames without hand → reset + INACTIVE
-FIST_HOLD_SECONDS       = 0.5     # Hold closed fist this long to stop listening
+STEP_FRAMES             = 10       # Run inference every N frames
+PALM_HOLD_SECONDS       = 0.5      # Hold open palm this long to activate
+FIST_HOLD_SECONDS       = 0.5      # Hold closed fist this long to cancel/stop
+LISTEN_WINDOW_SECONDS   = 8.0      # Duration of LISTENING state before timeout
+MIN_MOTION_VELOCITY     = 0.005    # Minimum hand movement to classify
+SWIPE_AXIS_RATIO        = 0.60     # Displacement dominance along target axis
+CONFIDENCE_THRESHOLD    = 0.70     # Minimum average confidence to confirm
+SMOOTHING_VOTES         = 3        # Consecutive agreeing windows required
+ACTION_COOLDOWN         = 0.80     # Minimum delay between executed actions
+NO_HAND_RESET_FRAMES    = 5        # Empty frames before state reset to INACTIVE
 
 DEBUG_LOG_PATH = "debug_log.csv"
 LOG_COLUMNS = [
@@ -63,16 +66,16 @@ LOG_COLUMNS = [
 # Hand Skeleton Topology
 # ---------------------------------------------------------
 HAND_CONNECTIONS = [
-    (0, 1), (1, 2), (2, 3), (3, 4),
-    (0, 5), (5, 6), (6, 7), (7, 8),
-    (5, 9), (9, 10), (10, 11), (11, 12),
-    (9, 13), (13, 14), (14, 15), (15, 16),
-    (13, 17), (17, 18), (18, 19), (19, 20),
-    (0, 17),
+    (0, 1), (1, 2), (2, 3), (3, 4),        # Thumb
+    (0, 5), (5, 6), (6, 7), (7, 8),        # Index finger
+    (5, 9), (9, 10), (10, 11), (11, 12),   # Middle finger
+    (9, 13), (13, 14), (14, 15), (15, 16), # Ring finger
+    (13, 17), (17, 18), (18, 19), (19, 20),# Pinky
+    (0, 17),                               # Palm base
 ]
 
 # ---------------------------------------------------------
-# Gesture → PyAutoGUI Action Map (unchanged)
+# Gesture → Action Map
 # ---------------------------------------------------------
 GESTURE_ACTION_MAP = {
     "Swiping Left": {
@@ -127,21 +130,88 @@ GESTURE_ACTION_MAP = {
     },
 }
 
-# Swipe gesture names (need directional check)
 SWIPE_GESTURES = {"Swiping Left", "Swiping Right", "Swiping Up", "Swiping Down"}
 
+STATE_COLORS = {
+    "INACTIVE":  (128, 128, 128),
+    "LISTENING": (0, 200, 255),
+}
+
+STATE_EMOJI = {
+    "INACTIVE":  "⚫",
+    "LISTENING": "🟡",
+}
+
 # ---------------------------------------------------------
-# Thread-Safe Debug Logging
+# Global Pre-Warmed Engine Resources
+# Loaded ONCE in main thread so worker threads never block
 # ---------------------------------------------------------
-_log_lock = threading.Lock()
+_GESTURE_MODEL    = None
+_MODEL_NAME       = None
+_LABEL_MAPPING    = None
+_HAND_LANDMARKER  = None
+_DETECTOR_LOCK    = threading.Lock()
+_LOG_LOCK         = threading.Lock()
 
 
+def load_and_warm_resources():
+    """
+    Load model and hand detector in the main thread and warm them up.
+    Guarantees instant VideoProcessor creation and prevents WebRTC timeouts.
+    """
+    global _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
+
+    if _GESTURE_MODEL is None:
+        candidates = ["gesture_model_legacy.h5", "gesture_model.h5"]
+        for p in candidates:
+            if os.path.exists(p):
+                try:
+                    _GESTURE_MODEL = tf.keras.models.load_model(p)
+                    _MODEL_NAME = p
+                    break
+                except Exception:
+                    continue
+        if _GESTURE_MODEL is None:
+            raise FileNotFoundError("Could not find a valid gesture model .h5 file.")
+
+        # Warm up Keras model
+        dummy_seq = np.zeros((1, BUFFER_SIZE, NUM_COORDS), dtype=np.float32)
+        _ = _GESTURE_MODEL.predict(dummy_seq, verbose=0)
+
+    if _LABEL_MAPPING is None:
+        if not os.path.exists("label_mapping.json"):
+            raise FileNotFoundError("Missing label_mapping.json")
+        with open("label_mapping.json", "r") as f:
+            _LABEL_MAPPING = json.load(f)["idx_to_label"]
+
+    if _HAND_LANDMARKER is None:
+        if not os.path.exists("hand_landmarker.task"):
+            raise FileNotFoundError("Missing hand_landmarker.task")
+        base = python.BaseOptions(model_asset_path="hand_landmarker.task")
+        opts = vision.HandLandmarkerOptions(
+            base_options=base,
+            num_hands=1,
+            running_mode=vision.RunningMode.IMAGE,
+        )
+        _HAND_LANDMARKER = vision.HandLandmarker.create_from_options(opts)
+
+        # Warm up MediaPipe detector
+        dummy_bgr = np.zeros((480, 640, 3), dtype=np.uint8)
+        dummy_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy_bgr)
+        _ = _HAND_LANDMARKER.detect(dummy_mp)
+
+    return _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
+
+
+# ---------------------------------------------------------
+# Thread-Safe Debug Logger
+# ---------------------------------------------------------
 def log_event(
     state, hand_detected, motion_velocity, window_id,
     predicted_class, confidence, top3_classes,
     smoothed_class, action_triggered, hand_landmarks="",
 ):
-    """Append one row to debug_log.csv (thread-safe)."""
+    """Append one event row to debug_log.csv."""
     row = {
         "timestamp":        datetime.datetime.now().isoformat(),
         "state":            state,
@@ -155,7 +225,7 @@ def log_event(
         "action_triggered": action_triggered,
         "hand_landmarks":   hand_landmarks,
     }
-    with _log_lock:
+    with _LOG_LOCK:
         write_header = not os.path.exists(DEBUG_LOG_PATH)
         with open(DEBUG_LOG_PATH, "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=LOG_COLUMNS)
@@ -165,76 +235,57 @@ def log_event(
 
 
 # ---------------------------------------------------------
-# Standalone Helper Functions
+# Helper Rule-Based Functions
 # ---------------------------------------------------------
-
-def is_fist_closed(landmarks_list) -> bool:
+def is_palm_open(landmarks) -> bool:
     """
-    Return True when at least 3 of the 4 main fingers are curled (closed fist).
-    Opposite of is_palm_open — used as the STOP gesture while LISTENING.
+    Return True when at least 3 of 4 fingers (index, middle, ring, pinky)
+    are extended relative to the wrist. Uses 2D distance for robust webcam tracking.
     """
-    if not landmarks_list or len(landmarks_list) < 21:
+    if not landmarks or len(landmarks) < 21:
         return False
 
-    lm = landmarks_list
-
-    def dist2d(a, b):
+    def d2(a, b):
         return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
-    wrist = lm[0]
+    wrist = landmarks[0]
+    idx_ext = d2(landmarks[8], wrist) > d2(landmarks[6], wrist)
+    mid_ext = d2(landmarks[12], wrist) > d2(landmarks[10], wrist)
+    rng_ext = d2(landmarks[16], wrist) > d2(landmarks[14], wrist)
+    pnk_ext = d2(landmarks[20], wrist) > d2(landmarks[18], wrist)
 
-    # Finger curled: tip CLOSER to wrist than PIP joint
-    index_curl  = dist2d(lm[8],  wrist) < dist2d(lm[6],  wrist)
-    middle_curl = dist2d(lm[12], wrist) < dist2d(lm[10], wrist)
-    ring_curl   = dist2d(lm[16], wrist) < dist2d(lm[14], wrist)
-    pinky_curl  = dist2d(lm[20], wrist) < dist2d(lm[18], wrist)
-
-    return sum([index_curl, middle_curl, ring_curl, pinky_curl]) >= 3
+    return sum([idx_ext, mid_ext, rng_ext, pnk_ext]) >= 3
 
 
-def is_palm_open(landmarks_list) -> bool:
+def is_fist_closed(landmarks) -> bool:
     """
-    Return True when at least 3 of the 4 main fingers are extended.
-    Relaxed check: no palm-facing requirement (cross-product is unreliable
-    under typical webcam lighting and angles).
-    landmarks_list: list of 21 NormalizedLandmark objects (with .x, .y, .z).
+    Return True when at least 3 of 4 fingers are curled toward the palm.
+    Used as the natural STOP/CANCEL gesture while in LISTENING state.
     """
-    if not landmarks_list or len(landmarks_list) < 21:
+    if not landmarks or len(landmarks) < 21:
         return False
 
-    lm = landmarks_list
-
-    def dist2d(a, b):
-        """2-D distance (x,y only) — more stable than 3-D with noisy z."""
+    def d2(a, b):
         return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
-    wrist = lm[0]
+    wrist = landmarks[0]
+    idx_c = d2(landmarks[8], wrist) < d2(landmarks[6], wrist)
+    mid_c = d2(landmarks[12], wrist) < d2(landmarks[10], wrist)
+    rng_c = d2(landmarks[16], wrist) < d2(landmarks[14], wrist)
+    pnk_c = d2(landmarks[20], wrist) < d2(landmarks[18], wrist)
 
-    # Finger extended: tip farther from wrist than its PIP joint (2-D)
-    index_ext  = dist2d(lm[8],  wrist) > dist2d(lm[6],  wrist)
-    middle_ext = dist2d(lm[12], wrist) > dist2d(lm[10], wrist)
-    ring_ext   = dist2d(lm[16], wrist) > dist2d(lm[14], wrist)
-    pinky_ext  = dist2d(lm[20], wrist) > dist2d(lm[18], wrist)
-
-    # Require at least 3 of the 4 fingers extended (thumb intentionally excluded
-    # — it moves unpredictably and varies by hand orientation)
-    fingers_extended = sum([index_ext, middle_ext, ring_ext, pinky_ext])
-    return fingers_extended >= 3
+    return sum([idx_c, mid_c, rng_c, pnk_c]) >= 3
 
 
 def compute_motion_velocity(buffer: collections.deque) -> float:
-    """
-    Mean L2 distance between consecutive frames in the buffer.
-    Returns 0.0 for empty / all-zero buffers.
-    """
+    """Compute average L2 distance between consecutive landmark vectors in buffer."""
     frames = list(buffer)
     if len(frames) < 2:
         return 0.0
 
     total, count = 0.0, 0
     for i in range(1, len(frames)):
-        diff = frames[i] - frames[i - 1]
-        norm = float(np.linalg.norm(diff))
+        norm = float(np.linalg.norm(frames[i] - frames[i - 1]))
         if norm > 0:
             total += norm
             count += 1
@@ -242,10 +293,10 @@ def compute_motion_velocity(buffer: collections.deque) -> float:
     return total / count if count > 0 else 0.0
 
 
-def check_swipe_direction(buffer: collections.deque, gesture_name: str) -> bool:
+def check_swipe_direction(buffer: collections.deque, gesture_name: str, min_ratio: float) -> bool:
     """
-    For swipe gestures, verify the motion is predominantly along the right axis.
-    Returns True for non-swipe gestures (no check needed).
+    Verify motion displacement is predominantly along the intended axis:
+    Horizontal (dx) for Left/Right swipes, Vertical (dy) for Up/Down swipes.
     """
     if gesture_name not in SWIPE_GESTURES:
         return True
@@ -254,221 +305,131 @@ def check_swipe_direction(buffer: collections.deque, gesture_name: str) -> bool:
     if len(frames) < 2:
         return False
 
-    # Wrist x,y are the first two coords of each 63-dim vector
     first, last = frames[0], frames[-1]
     dx = abs(float(last[0]) - float(first[0]))
     dy = abs(float(last[1]) - float(first[1]))
     total = dx + dy + 1e-6
 
     if gesture_name in ("Swiping Left", "Swiping Right"):
-        return dx / total >= SWIPE_AXIS_RATIO
-    else:  # Swiping Up / Swiping Down
-        return dy / total >= SWIPE_AXIS_RATIO
+        return (dx / total) >= min_ratio
+    else:
+        return (dy / total) >= min_ratio
 
 
 def classify_window(model, buffer: collections.deque, mapping: dict):
-    """
-    Run model on current buffer.
-    Returns (predicted_class: str, confidence: float, top3: list[tuple])
-    """
-    input_seq = np.expand_dims(np.array(buffer), axis=0).astype(np.float32)
-    preds = model.predict(input_seq, verbose=0)[0]
+    """Run model inference on the 37-frame sequence. Returns (class, conf, top3)."""
+    seq = np.expand_dims(np.array(buffer), axis=0).astype(np.float32)
+    preds = model.predict(seq, verbose=0)[0]
 
-    pred_idx = int(np.argmax(preds))
-    confidence = float(preds[pred_idx])
-    gesture_name = mapping.get(str(pred_idx), "Unknown")
+    idx = int(np.argmax(preds))
+    conf = float(preds[idx])
+    name = mapping.get(str(idx), "Unknown")
 
-    # Build top-3
     top_indices = np.argsort(preds)[::-1][:3]
-    top3 = [(mapping.get(str(int(i)), "Unknown"), float(preds[i])) for i in top_indices]
+    top3 = [(mapping.get(str(int(i)), "?"), float(preds[i])) for i in top_indices]
 
-    return gesture_name, confidence, top3
+    return name, conf, top3
 
 
 def update_temporal_smoother(
     smoother_deque: collections.deque,
     predicted_class: str,
     confidence: float,
-) -> str:
+    required_votes: int,
+    conf_threshold: float,
+):
     """
-    Append prediction to smoother deque (maxlen=SMOOTHING_VOTES).
-    Returns confirmed class if all recent predictions agree and avg confidence
-    exceeds CONFIDENCE_THRESHOLD, otherwise returns None.
+    Require `required_votes` consecutive windows with the same gesture and
+    average confidence >= `conf_threshold`.
     """
     smoother_deque.append((predicted_class, confidence))
-
-    if len(smoother_deque) < SMOOTHING_VOTES:
+    if len(smoother_deque) < required_votes:
         return None
 
-    classes = [item[0] for item in smoother_deque]
-    confs   = [item[1] for item in smoother_deque]
+    recent_classes = [item[0] for item in list(smoother_deque)[-required_votes:]]
+    recent_confs   = [item[1] for item in list(smoother_deque)[-required_votes:]]
 
-    if len(set(classes)) == 1 and sum(confs) / len(confs) >= CONFIDENCE_THRESHOLD:
-        return classes[0]
+    if len(set(recent_classes)) == 1 and (sum(recent_confs) / len(recent_confs)) >= conf_threshold:
+        return recent_classes[0]
 
     return None
 
 
 # ---------------------------------------------------------
-# Resource Loading — module-level globals (loaded once in main thread)
-# Using plain globals instead of @st.cache_resource so the background
-# webrtc worker thread can access them without a Streamlit context.
+# Core Frame Processing Logic (Shared by WebRTC & OpenCV)
 # ---------------------------------------------------------
+class GestureEngine:
+    """Encapsulates all hand-tracking, state machine, and gesture logic."""
 
-_GESTURE_MODEL    = None
-_MODEL_NAME       = None
-_LABEL_MAPPING    = None
-_HAND_LANDMARKER  = None
-
-
-def _load_all_resources():
-    """
-    Called once from main() (main thread) before webrtc_streamer.
-    Populates module-level globals so GestureVideoProcessor.__init__
-    (which runs in a background thread) can reference them directly.
-    """
-    global _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
-
-    if _GESTURE_MODEL is None:
-        candidates = ["gesture_model_legacy.h5", "gesture_model.h5"]
-        for path in candidates:
-            if os.path.exists(path):
-                try:
-                    _GESTURE_MODEL = tf.keras.models.load_model(path)
-                    _MODEL_NAME    = path
-                    break
-                except Exception:
-                    continue
-        if _GESTURE_MODEL is None:
-            raise FileNotFoundError("Could not find a valid gesture model .h5 file.")
-
-    if _LABEL_MAPPING is None:
-        mapping_path = "label_mapping.json"
-        if not os.path.exists(mapping_path):
-            raise FileNotFoundError(f"Missing {mapping_path}")
-        with open(mapping_path, "r") as f:
-            data = json.load(f)
-        _LABEL_MAPPING = data["idx_to_label"]
-
-    if _HAND_LANDMARKER is None:
-        task_path = "hand_landmarker.task"
-        if not os.path.exists(task_path):
-            raise FileNotFoundError(f"Missing {task_path}")
-        base_options = python.BaseOptions(model_asset_path=task_path)
-        options = vision.HandLandmarkerOptions(
-            base_options=base_options,
-            num_hands=1,
-            running_mode=vision.RunningMode.IMAGE,
-        )
-        _HAND_LANDMARKER = vision.HandLandmarker.create_from_options(options)
-
-    return _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
-
-
-# ---------------------------------------------------------
-# State Machine Colors
-# ---------------------------------------------------------
-STATE_COLORS = {
-    "INACTIVE":  (128, 128, 128),
-    "LISTENING": (0, 200, 255),
-    "ACTIVE":    (0, 255, 100),
-}
-
-STATE_EMOJI = {
-    "INACTIVE":  "⚫",
-    "LISTENING": "🟡",
-    "ACTIVE":    "🟢",
-}
-
-
-# ---------------------------------------------------------
-# Video Processor
-# ---------------------------------------------------------
-class GestureVideoProcessor(VideoProcessorBase):
-
-    def __init__(self):
-        self.lock = threading.Lock()
-
-        # --- State machine ---
-        self.system_state    = "INACTIVE"   # "INACTIVE" | "LISTENING"
-        self.listen_start_time = 0.0
-
-        # --- Palm activation tracking ---
-        self.palm_hold_start = None         # monotonic time when palm first detected
-        self.fist_hold_start = None         # monotonic time when fist first detected (stop)
-
-        # --- Frame buffer & hand presence ---
-        self.frame_buffer      = collections.deque(maxlen=BUFFER_SIZE)
-        self.hand_pres_history = collections.deque(maxlen=BUFFER_SIZE)
-        self.no_hand_streak    = 0
-
-        # --- Temporal smoothing ---
-        self.smoother        = collections.deque(maxlen=SMOOTHING_VOTES)
-        self.window_id       = 0
-        self.frames_since_classify = 0
-
-        # --- Cooldown ---
-        self.last_action_time       = 0.0
-        self.last_confirmed_gesture = "none"
-
-        # --- UI telemetry (read by main thread under self.lock) ---
-        self.latest_gesture    = "Waiting..."
-        self.latest_confidence = 0.0
-        self.latest_state      = "INACTIVE"
-        self.latest_action     = "None"
-        self.latest_velocity   = 0.0
-        self.latest_smoothed   = "none"
-        self.action_history    = []          # list of dicts
-
-        # --- Configurable settings (updated from UI) ---
-        self.confidence_threshold  = CONFIDENCE_THRESHOLD
-        self.cooldown_seconds      = ACTION_COOLDOWN
-        self.actions_enabled       = True
-        self.draw_overlay          = True
-        self.palm_hold_threshold   = PALM_HOLD_SECONDS
-        self.velocity_threshold    = MIN_MOTION_VELOCITY
-        self.swipe_axis_ratio      = SWIPE_AXIS_RATIO
-        self.smoothing_votes_cfg   = SMOOTHING_VOTES
-        self.listen_window_cfg     = LISTEN_WINDOW_SECONDS
-
-        # --- Resources (pre-loaded in main thread, safe to reference here) ---
-        self.model      = _GESTURE_MODEL
-        self.model_name = _MODEL_NAME
-        self.mapping    = _LABEL_MAPPING
-        self.detector   = _HAND_LANDMARKER
-
-    # ------------------------------------------------------------------
-    def update_settings(
+    def __init__(
         self,
-        threshold, cooldown, enabled, overlay,
+        confidence_threshold=CONFIDENCE_THRESHOLD,
+        cooldown=ACTION_COOLDOWN,
+        actions_enabled=True,
+        draw_overlay=True,
         palm_hold=PALM_HOLD_SECONDS,
         velocity_threshold=MIN_MOTION_VELOCITY,
         swipe_ratio=SWIPE_AXIS_RATIO,
         smoothing_votes=SMOOTHING_VOTES,
         listen_window=LISTEN_WINDOW_SECONDS,
     ):
-        with self.lock:
-            self.confidence_threshold = threshold
-            self.cooldown_seconds     = cooldown
-            self.actions_enabled      = enabled
-            self.draw_overlay         = overlay
-            self.palm_hold_threshold  = palm_hold
-            self.velocity_threshold   = velocity_threshold
-            self.swipe_axis_ratio     = swipe_ratio
-            self.smoothing_votes_cfg  = smoothing_votes
-            self.listen_window_cfg    = listen_window
+        self.lock = threading.Lock()
 
-    # ------------------------------------------------------------------
+        # Tunables
+        self.confidence_threshold  = confidence_threshold
+        self.cooldown_seconds      = cooldown
+        self.actions_enabled       = actions_enabled
+        self.draw_overlay          = draw_overlay
+        self.palm_hold_threshold   = palm_hold
+        self.velocity_threshold    = velocity_threshold
+        self.swipe_axis_ratio      = swipe_ratio
+        self.smoothing_votes_cfg   = smoothing_votes
+        self.listen_window_cfg     = listen_window
+
+        # State machine
+        self.system_state     = "INACTIVE"   # INACTIVE | LISTENING
+        self.listen_start     = 0.0
+        self.palm_hold_start  = None
+        self.fist_hold_start  = None
+
+        # Buffers & history
+        self.frame_buffer          = collections.deque(maxlen=BUFFER_SIZE)
+        self.smoother              = collections.deque(maxlen=smoothing_votes)
+        self.no_hand_streak        = 0
+        self.window_id             = 0
+        self.frames_since_classify = 0
+        self.last_action_time      = 0.0
+
+        # UI Telemetry
+        self.latest_gesture    = "Waiting..."
+        self.latest_confidence = 0.0
+        self.latest_state      = "INACTIVE"
+        self.latest_action     = "None"
+        self.latest_velocity   = 0.0
+        self.latest_smoothed   = "none"
+        self.action_history    = []
+
+        # Resources (warmed globals)
+        self.model      = _GESTURE_MODEL
+        self.model_name = _MODEL_NAME
+        self.mapping    = _LABEL_MAPPING
+        self.detector   = _HAND_LANDMARKER
+
+    def update_settings(self, **kwargs):
+        with self.lock:
+            for k, v in kwargs.items():
+                if hasattr(self, k):
+                    setattr(self, k, v)
+
     def manual_activate(self):
-        """Called from the UI 'Start Listening' button."""
         with self.lock:
-            self.system_state     = "LISTENING"
-            self.listen_start_time = time.monotonic()
+            self.system_state = "LISTENING"
+            self.listen_start = time.monotonic()
             self.smoother.clear()
+            self.palm_hold_start = None
+            self.fist_hold_start = None
 
-    # ------------------------------------------------------------------
-    def _reset_to_inactive(self):
-        """Reset buffers and return to INACTIVE (call without lock held)."""
+    def reset_to_inactive(self):
         self.system_state    = "INACTIVE"
         self.palm_hold_start = None
         self.fist_hold_start = None
@@ -476,102 +437,98 @@ class GestureVideoProcessor(VideoProcessorBase):
         self.smoother.clear()
         self.no_hand_streak  = 0
 
-    # ------------------------------------------------------------------
-    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
-        img = frame.to_ndarray(format="bgr24")
-        img = cv2.flip(img, 1)
-        h, w, _ = img.shape
+    def process_bgr_frame(self, img: np.ndarray) -> np.ndarray:
+        """Process one BGR video frame in-place and return annotated output."""
+        h, w = img.shape[:2]
+        now = time.monotonic()
 
-        # ---- 1. MediaPipe detection ----
-        rgb      = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        # 1. MediaPipe detection
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
+        detection_result = None
         try:
-            result = self.detector.detect(mp_image)
+            with _DETECTOR_LOCK:
+                detection_result = self.detector.detect(mp_image)
         except Exception:
-            result = None
+            detection_result = None
 
-        has_hand        = False
-        raw_landmarks   = []
-        frame_features  = np.zeros(NUM_COORDS, dtype=np.float32)
-        landmark_pixels = []
-        landmark_json   = ""
+        has_hand       = False
+        raw_landmarks  = []
+        frame_features = np.zeros(NUM_COORDS, dtype=np.float32)
+        lm_pixels      = []
+        lm_json        = ""
 
-        if result and result.hand_landmarks and len(result.hand_landmarks) > 0:
-            has_hand     = True
-            hand         = result.hand_landmarks[0]
+        if detection_result and detection_result.hand_landmarks:
+            has_hand = True
+            hand = detection_result.hand_landmarks[0]
             raw_landmarks = hand
-            coords       = []
-            lm_data      = []
+            coords  = []
+            lm_data = []
             for lm in hand:
                 coords.extend([lm.x, lm.y, lm.z])
-                landmark_pixels.append((int(lm.x * w), int(lm.y * h)))
+                lm_pixels.append((int(lm.x * w), int(lm.y * h)))
                 lm_data.append({"x": round(lm.x, 5), "y": round(lm.y, 5), "z": round(lm.z, 5)})
             frame_features = np.array(coords, dtype=np.float32)
-            landmark_json  = json.dumps(lm_data)
+            lm_json = json.dumps(lm_data)
 
-            # Draw skeleton
+            # Draw hand skeleton overlay
             if self.draw_overlay:
                 for p1, p2 in HAND_CONNECTIONS:
-                    if p1 < len(landmark_pixels) and p2 < len(landmark_pixels):
-                        cv2.line(img, landmark_pixels[p1], landmark_pixels[p2], (0, 230, 255), 2)
-                for px, py in landmark_pixels:
+                    if p1 < len(lm_pixels) and p2 < len(lm_pixels):
+                        cv2.line(img, lm_pixels[p1], lm_pixels[p2], (0, 230, 255), 2)
+                for px, py in lm_pixels:
                     cv2.circle(img, (px, py), 4, (0, 255, 128), -1)
                     cv2.circle(img, (px, py), 5, (0, 100, 50), 1)
 
-        # ---- 2. Hand-presence tracking ----
+        # 2. Hand presence gate (>5 missing frames -> reset)
         if has_hand:
             self.no_hand_streak = 0
         else:
             self.no_hand_streak += 1
 
-        self.hand_pres_history.append(has_hand)
-
-        # ---- 3. No-hand reset ----
         if self.no_hand_streak > NO_HAND_RESET_FRAMES:
-            self._reset_to_inactive()
+            self.reset_to_inactive()
 
-        # ---- 4. Palm activation gate (only when INACTIVE) ----
-        now = time.monotonic()
+        # 3. Activation Gate: Open Palm (only when INACTIVE)
         if has_hand and self.system_state == "INACTIVE":
             if is_palm_open(raw_landmarks):
                 if self.palm_hold_start is None:
                     self.palm_hold_start = now
-                held = now - self.palm_hold_start
-                if held >= self.palm_hold_threshold:
-                    self.system_state      = "LISTENING"
-                    self.listen_start_time = now
-                    self.palm_hold_start   = None
+                if (now - self.palm_hold_start) >= self.palm_hold_threshold:
+                    self.system_state     = "LISTENING"
+                    self.listen_start     = now
+                    self.palm_hold_start  = None
                     self.smoother.clear()
             else:
                 self.palm_hold_start = None
 
-        # ---- 5. Listening window timeout ----
+        # 4. Listening window timeout (default 8s)
         if self.system_state == "LISTENING":
-            if (now - self.listen_start_time) > self.listen_window_cfg:
-                self._reset_to_inactive()
+            if (now - self.listen_start) > self.listen_window_cfg:
+                self.reset_to_inactive()
 
-        # ---- 5b. Fist stop gesture (while LISTENING) ----
+        # 5. Cancellation Gesture: Closed Fist (only when LISTENING)
         if has_hand and self.system_state == "LISTENING":
             if is_fist_closed(raw_landmarks):
                 if self.fist_hold_start is None:
                     self.fist_hold_start = now
                 if (now - self.fist_hold_start) >= FIST_HOLD_SECONDS:
-                    self._reset_to_inactive()   # user cancelled listening
+                    self.reset_to_inactive()
             else:
                 self.fist_hold_start = None
 
-        # ---- 6. Accumulate frame into buffer ----
+        # 6. Accumulate frame into buffer
         self.frame_buffer.append(frame_features)
         self.frames_since_classify += 1
 
-        # ---- 7. Classification block (only when LISTENING + buffer full) ----
-        action_triggered_str = "none"
-        smoothed_class       = "none"
-        predicted_class      = "none"
-        confidence_val       = 0.0
-        velocity             = 0.0
-        top3_str             = ""
+        # 7. Classification Pipeline (when LISTENING and buffer full)
+        predicted_class  = "none"
+        confidence_val   = 0.0
+        velocity         = 0.0
+        smoothed_class   = "none"
+        action_triggered = "none"
+        top3_str         = ""
 
         if (
             self.system_state == "LISTENING"
@@ -580,102 +537,93 @@ class GestureVideoProcessor(VideoProcessorBase):
         ):
             self.frames_since_classify = 0
             self.window_id += 1
-            current_window_id = self.window_id
+            wid = self.window_id
 
-            # --- Motion pre-filter ---
+            # Motion pre-filter
             velocity = compute_motion_velocity(self.frame_buffer)
             if velocity < self.velocity_threshold:
                 log_event(
                     state=self.system_state, hand_detected=has_hand,
-                    motion_velocity=velocity, window_id=current_window_id,
+                    motion_velocity=velocity, window_id=wid,
                     predicted_class="none", confidence=0.0,
                     top3_classes="motion_too_low",
                     smoothed_class="none", action_triggered="none",
-                    hand_landmarks=landmark_json,
+                    hand_landmarks=lm_json,
                 )
             else:
-                # --- Classify ---
                 try:
                     predicted_class, confidence_val, top3 = classify_window(
                         self.model, self.frame_buffer, self.mapping
                     )
                     top3_str = ", ".join(f"{n}:{v:.3f}" for n, v in top3)
 
-                    # --- Swipe direction filter ---
-                    direction_ok = check_swipe_direction(self.frame_buffer, predicted_class)
-                    if not direction_ok:
+                    # Directional axis filter for swipes
+                    if not check_swipe_direction(self.frame_buffer, predicted_class, self.swipe_axis_ratio):
                         predicted_class = "none"
                         confidence_val  = 0.0
-                        smoothed_class  = "none"
                     else:
-                        # --- Temporal smoother ---
+                        # Temporal smoothing
                         confirmed = update_temporal_smoother(
-                            self.smoother, predicted_class, confidence_val
+                            self.smoother, predicted_class, confidence_val,
+                            self.smoothing_votes_cfg, self.confidence_threshold,
                         )
                         if confirmed and confirmed != "Doing other things":
                             smoothed_class = confirmed
 
-                            # --- Cooldown check ---
+                            # Cooldown check
                             if (now - self.last_action_time) >= self.cooldown_seconds:
-                                action_info = GESTURE_ACTION_MAP.get(confirmed, {})
-                                action_fn   = action_info.get("action")
-                                if action_fn and self.actions_enabled:
+                                info = GESTURE_ACTION_MAP.get(confirmed, {})
+                                fn = info.get("action")
+                                if fn and self.actions_enabled:
                                     try:
-                                        action_fn()
-                                        action_triggered_str = action_info.get("description", confirmed)
+                                        fn()
+                                        action_triggered = info.get("description", confirmed)
                                         self.last_action_time = now
 
                                         with self.lock:
-                                            self.latest_action = (
-                                                f"{action_info.get('icon', '')} "
-                                                f"{action_info.get('description', confirmed)}"
-                                            )
+                                            self.latest_action = f"{info.get('icon','')} {info.get('description', confirmed)}"
                                             self.action_history.append({
                                                 "time":       time.strftime("%H:%M:%S"),
                                                 "gesture":    confirmed,
-                                                "action":     action_info.get("description", confirmed),
+                                                "action":     info.get("description", confirmed),
                                                 "confidence": f"{confidence_val:.1%}",
                                             })
                                             if len(self.action_history) > 10:
                                                 self.action_history.pop(0)
-                                    except Exception as act_err:
-                                        action_triggered_str = f"error: {act_err}"
+                                    except Exception as err:
+                                        action_triggered = f"error: {err}"
 
-                                # Return to inactive after gesture fires
-                                self._reset_to_inactive()
-
+                                # Reset to inactive after gesture execution
+                                self.reset_to_inactive()
                 except Exception:
                     predicted_class = "error"
-                    confidence_val  = 0.0
 
                 log_event(
                     state=self.system_state, hand_detected=has_hand,
-                    motion_velocity=velocity, window_id=current_window_id,
+                    motion_velocity=velocity, window_id=wid,
                     predicted_class=predicted_class, confidence=confidence_val,
                     top3_classes=top3_str, smoothed_class=smoothed_class,
-                    action_triggered=action_triggered_str,
-                    hand_landmarks=landmark_json,
+                    action_triggered=action_triggered, hand_landmarks=lm_json,
                 )
 
-        # ---- 8. Update UI telemetry ----
+        # 8. Update thread-safe telemetry
         with self.lock:
-            self.latest_state      = self.system_state
-            self.latest_velocity   = velocity
+            self.latest_state    = self.system_state
+            self.latest_velocity = velocity
             if predicted_class not in ("none", "error", ""):
                 self.latest_gesture    = predicted_class
                 self.latest_confidence = confidence_val
             if smoothed_class != "none":
                 self.latest_smoothed = smoothed_class
 
-        # ---- 9. Draw HUD ----
+        # 9. Draw HUD Overlay
         if self.draw_overlay:
             self._draw_hud(img, w, h, now, velocity)
 
-        return av.VideoFrame.from_ndarray(img, format="bgr24")
+        return img
 
-    # ------------------------------------------------------------------
     def _draw_hud(self, img, w, h, now, velocity):
-        """Draw semi-transparent HUD with state badge on the camera frame."""
+        """Draw semi-transparent HUD banner with indicators on top of frame."""
         overlay = img.copy()
         cv2.rectangle(overlay, (0, 0), (w, 72), (20, 20, 25), -1)
         cv2.addWeighted(overlay, 0.75, img, 0.25, 0, img)
@@ -690,51 +638,75 @@ class GestureVideoProcessor(VideoProcessorBase):
 
         state_color = STATE_COLORS.get(state, (128, 128, 128))
 
-        # State badge (top-left pill)
-        badge_text = f"[{state}]"
-        cv2.putText(img, badge_text, (12, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, state_color, 2, cv2.LINE_AA)
+        # State pill badge [INACTIVE] / [LISTENING]
+        cv2.putText(
+            img, f"[{state}]", (12, 24),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, state_color, 2, cv2.LINE_AA,
+        )
 
-        # Palm progress bar (when in INACTIVE and palm is being held)
+        # Palm hold progress bar (yellow)
         if state == "INACTIVE" and self.palm_hold_start is not None:
-            held    = now - self.palm_hold_start
-            ratio   = min(held / self.palm_hold_threshold, 1.0)
-            bar_w   = int(w * 0.4 * ratio)
+            held = now - self.palm_hold_start
+            ratio = min(held / self.palm_hold_threshold, 1.0)
+            bar_w = int(w * 0.4 * ratio)
             cv2.rectangle(img, (12, 30), (12 + int(w * 0.4), 38), (60, 60, 60), -1)
             cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 220, 255), -1)
             cv2.putText(img, "PALM HOLD", (14, 48),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1, cv2.LINE_AA)
 
-        # Fist stop progress bar (when LISTENING and fist is being held)
+        # Fist stop progress bar (red/orange)
         if state == "LISTENING" and self.fist_hold_start is not None:
-            held  = now - self.fist_hold_start
+            held = now - self.fist_hold_start
             ratio = min(held / FIST_HOLD_SECONDS, 1.0)
             bar_w = int(w * 0.4 * ratio)
             cv2.rectangle(img, (12, 30), (12 + int(w * 0.4), 38), (60, 60, 60), -1)
             cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 60, 220), -1)
-            cv2.putText(img, "FIST → STOP", (14, 48),
+            cv2.putText(img, "FIST -> STOP", (14, 48),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 120, 255), 1, cv2.LINE_AA)
 
-        # Gesture + confidence (right side)
-        if gesture not in ("Waiting...", "No Hand Detected", "none"):
-            g_color = (0, 255, 100) if conf >= self.confidence_threshold else (0, 180, 255)
-            g_text  = f"{gesture} ({conf:.0%})"
+        # Gesture + confidence display
+        if gesture not in ("Waiting...", "none", "error", ""):
+            gc = (0, 255, 100) if conf >= self.confidence_threshold else (0, 180, 255)
+            g_text = f"{gesture} ({conf:.0%})"
         else:
-            g_color = (180, 180, 180)
-            g_text  = gesture
+            gc = (180, 180, 180)
+            g_text = gesture
 
         cv2.putText(img, g_text, (160, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.60, g_color, 2, cv2.LINE_AA)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.60, gc, 2, cv2.LINE_AA)
 
-        # Velocity + buffer
-        info_text = f"v={velocity:.4f}  buf={buf_len}/{BUFFER_SIZE}"
-        cv2.putText(img, info_text, (160, 46),
+        # Velocity and buffer telemetry
+        v_text = f"v={velocity:.4f}  buf={buf_len}/{BUFFER_SIZE}"
+        cv2.putText(img, v_text, (160, 46),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
 
-        # Last triggered action (bottom-left)
+        # Action flash (recent 1.5s)
         if elapsed < 1.5 and action != "None":
             cv2.putText(img, f">> {action}", (12, 65),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 240, 255), 1, cv2.LINE_AA)
+
+
+# ---------------------------------------------------------
+# Streamlit-WebRTC Video Processor Wrapper
+# ---------------------------------------------------------
+class WebRtcGestureProcessor(VideoProcessorBase):
+    """Bridge between streamlit-webrtc and the GestureEngine."""
+
+    def __init__(self):
+        # Extremely fast init: references already warmed-up resources (0 ms)
+        self.engine = GestureEngine()
+
+    def update_settings(self, **kwargs):
+        self.engine.update_settings(**kwargs)
+
+    def manual_activate(self):
+        self.engine.manual_activate()
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
+        img = cv2.flip(img, 1)  # Natural mirror
+        annotated = self.engine.process_bgr_frame(img)
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
 
 # ---------------------------------------------------------
@@ -758,7 +730,6 @@ def main():
         .gesture-name{ font-size: 1.4rem; font-weight: 600; color: #FFFFFF; }
         .state-inactive { color: #888888; font-weight: 700; }
         .state-listening{ color: #00C8FF; font-weight: 700; }
-        .state-active   { color: #00FF64; font-weight: 700; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -767,47 +738,54 @@ def main():
     st.markdown('<p class="main-header">✋ Real-Time Gesture Control System</p>', unsafe_allow_html=True)
     st.markdown(
         '<p class="sub-header">Control your PC hands-free using MediaPipe + LSTM. '
-        'Hold an open palm to activate, then perform a gesture.</p>',
+        'Hold an open palm to activate, perform a gesture, or hold a fist to cancel.</p>',
         unsafe_allow_html=True,
     )
 
-    # Load all resources in the main (Streamlit) thread so the background
-    # webrtc worker thread can safely reference the module globals.
-    try:
-        model, model_file, _, _ = _load_all_resources()
-    except Exception as e:
-        st.error(f"Initialization error: {e}")
-        st.stop()
+    # 1. Pre-warm AI resources in main thread (shows nice spinner on first load)
+    with st.spinner("⚡ Initializing Gesture Recognition Engine & Models..."):
+        try:
+            _, model_file, _, _ = load_and_warm_resources()
+        except Exception as e:
+            st.error(f"❌ Initialization Error: {e}")
+            st.stop()
 
     # ------------------------------------------------------------------
-    # Sidebar
+    # Sidebar: Settings & Controls
     # ------------------------------------------------------------------
     with st.sidebar:
         st.header("⚙️ Settings & Controls")
 
+        cam_mode = st.radio(
+            "📹 Camera Source Mode",
+            options=["WebRTC (In-Browser Feed)", "OpenCV (Direct Desktop Webcam)"],
+            index=0,
+            help="WebRTC runs inside your browser. If your browser blocks camera or ICE fails, switch to OpenCV Direct Desktop Webcam.",
+        )
+
         actions_enabled = st.checkbox(
             "Enable PyAutoGUI Actions", value=True,
-            help="When checked, confirmed gestures will trigger real keyboard/mouse actions.",
+            help="When checked, gestures trigger real keyboard and mouse shortcuts.",
         )
         draw_overlay = st.checkbox(
-            "Show Hand Landmarks & HUD", value=True,
-            help="Render real-time hand skeleton and status HUD on the video stream.",
+            "Show Hand Skeleton & HUD", value=True,
+            help="Render hand joints, connections, and status banner directly onto the video.",
         )
 
         st.subheader("🎯 Confidence & Cooldown")
         conf_threshold = st.slider(
             "Confidence Threshold", 0.50, 0.95, CONFIDENCE_THRESHOLD, 0.05,
-            help="Minimum model confidence (after temporal smoothing) to execute an action.",
+            help="Minimum model confidence required to execute an action.",
         )
         cooldown_sec = st.slider(
             "Action Cooldown (s)", 0.5, 3.0, ACTION_COOLDOWN, 0.25,
-            help="Minimum time between consecutive action triggers.",
+            help="Delay between consecutive triggered actions.",
         )
 
         st.subheader("🖐 Activation Gate")
         palm_hold = st.slider(
             "Palm Hold Duration (s)", 0.3, 2.0, PALM_HOLD_SECONDS, 0.1,
-            help="How long to hold open palm to enter LISTENING state.",
+            help="Seconds to hold an open palm to enter LISTENING state.",
         )
         listen_window = st.slider(
             "Listening Window (s)", 3.0, 15.0, LISTEN_WINDOW_SECONDS, 1.0,
@@ -818,28 +796,26 @@ def main():
         vel_threshold = st.slider(
             "Min Motion Velocity", 0.001, 0.020, MIN_MOTION_VELOCITY, 0.001,
             format="%.3f",
-            help="Skip classification when hand is too still (reduces false positives).",
+            help="Skip classification when hand is still to prevent false positives.",
         )
         swipe_ratio = st.slider(
-            "Swipe Axis Ratio", 0.4, 0.9, SWIPE_AXIS_RATIO, 0.05,
-            help="Fraction of motion that must be along the swipe axis to accept the gesture.",
+            "Swipe Axis Dominance", 0.4, 0.9, SWIPE_AXIS_RATIO, 0.05,
+            help="Ratio of movement along target axis required to confirm swipes.",
         )
 
         st.subheader("📈 Temporal Smoothing")
         smoothing_votes = st.slider(
-            "Smoothing Votes Required", 1, 5, SMOOTHING_VOTES, 1,
-            help="Number of consecutive matching windows required to confirm a gesture.",
+            "Smoothing Windows", 1, 5, SMOOTHING_VOTES, 1,
+            help="Consecutive agreeing windows required to confirm a gesture.",
         )
 
         st.divider()
-
         st.subheader("🤖 Model Info")
-        st.caption(f"**Model:** `{_MODEL_NAME}`")
+        st.caption(f"**Model File:** `{model_file}`")
         st.caption("**Architecture:** 2-layer LSTM + Dense (Keras 2 / TF 2.13)")
-        st.caption("**Input Shape:** `(37 frames, 63 coords)`")
+        st.caption("**Sequence Input:** `(37 frames, 63 coords)`")
 
         st.divider()
-
         st.subheader("📋 Gesture Mappings")
         for g_name, info in GESTURE_ACTION_MAP.items():
             if info["action"] is not None:
@@ -848,190 +824,249 @@ def main():
                 st.markdown(f"**{info['icon']} {g_name}** → *(Idle)*")
 
     # ------------------------------------------------------------------
-    # Main layout: video | info
+    # Main Layout: 2 Columns
     # ------------------------------------------------------------------
     col_video, col_info = st.columns([1.6, 1.0], gap="medium")
 
-    with col_video:
-        st.subheader("📹 Live Video Stream")
-        st.caption(
-            "Click **START**, then hold an **open palm** toward the camera for "
-            f"{PALM_HOLD_SECONDS:.1f}s to activate. Or press **Start Listening** below."
-        )
-
-        rtc_config = RTCConfiguration(
-            {"iceServers": [
-                {"urls": ["stun:stun.l.google.com:19302"]},
-                {"urls": ["stun:stun1.l.google.com:19302"]},
-                {"urls": ["stun:stun2.l.google.com:19302"]},
-                {"urls": ["stun:stun.cloudflare.com:3478"]},
-            ]}
-        )
-
-        webrtc_ctx = webrtc_streamer(
-            key="gesture-control-streamer",
-            mode=WebRtcMode.SENDRECV,
-            rtc_configuration=rtc_config,
-            media_stream_constraints={"video": True, "audio": False},
-            video_processor_factory=GestureVideoProcessor,
-            async_processing=True,
-        )
-
-        if webrtc_ctx.video_processor:
-            webrtc_ctx.video_processor.update_settings(
-                threshold        = conf_threshold,
-                cooldown         = cooldown_sec,
-                enabled          = actions_enabled,
-                overlay          = draw_overlay,
-                palm_hold        = palm_hold,
-                velocity_threshold = vel_threshold,
-                swipe_ratio      = swipe_ratio,
-                smoothing_votes  = smoothing_votes,
-                listen_window    = listen_window,
-            )
-
-        # Manual activation button
-        if webrtc_ctx.video_processor:
-            if st.button("🎙️ Start Listening (Manual)"):
-                webrtc_ctx.video_processor.manual_activate()
-                st.success("Listening activated for "
-                           f"{listen_window:.0f}s — perform a gesture now!")
+    # Package current settings dictionary
+    current_settings = dict(
+        confidence_threshold = conf_threshold,
+        cooldown             = cooldown_sec,
+        actions_enabled      = actions_enabled,
+        draw_overlay         = draw_overlay,
+        palm_hold            = palm_hold,
+        velocity_threshold   = vel_threshold,
+        swipe_ratio          = swipe_ratio,
+        smoothing_votes      = smoothing_votes,
+        listen_window        = listen_window,
+    )
 
     # ------------------------------------------------------------------
-    # Info column
+    # MODE A: WebRTC (In-Browser Feed)
     # ------------------------------------------------------------------
-    with col_info:
-        st.subheader("📊 Recognition Status")
-
-        state_placeholder      = st.empty()
-        gesture_placeholder    = st.empty()
-        velocity_placeholder   = st.empty()
-        confidence_placeholder = st.empty()
-        action_placeholder     = st.empty()
-        history_placeholder    = st.empty()
-
-        if webrtc_ctx.video_processor:
-            proc = webrtc_ctx.video_processor
-            with proc.lock:
-                cur_state   = proc.latest_state
-                cur_gesture = proc.latest_gesture
-                cur_conf    = proc.latest_confidence
-                cur_action  = proc.latest_action
-                cur_vel     = proc.latest_velocity
-                cur_smoothed = proc.latest_smoothed
-                history     = list(proc.action_history)
-
-            # State badge
-            css_class = {
-                "INACTIVE":  "state-inactive",
-                "LISTENING": "state-listening",
-                "ACTIVE":    "state-active",
-            }.get(cur_state, "state-inactive")
-            emoji = STATE_EMOJI.get(cur_state, "⚫")
-
-            state_placeholder.markdown(
-                f"""
-                <div class="metric-card" style="border-left-color:#555;">
-                    <div style="color:#AAAAAA;font-size:0.85rem;">SYSTEM STATE</div>
-                    <div class="{css_class}" style="font-size:1.6rem;">{emoji} {cur_state}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+    if cam_mode == "WebRTC (In-Browser Feed)":
+        with col_video:
+            st.subheader("📹 Live Video Feed (WebRTC)")
+            st.caption(
+                "Click **START** below. Hold an **open palm** toward the camera for "
+                f"{palm_hold:.1f}s to activate. Or press **Start Listening** to bypass."
             )
 
-            # Gesture
-            icon = GESTURE_ACTION_MAP.get(cur_gesture, {}).get("icon", "✋")
-            gesture_placeholder.markdown(
-                f"""
-                <div class="metric-card">
-                    <div style="color:#AAAAAA;font-size:0.85rem;">RECOGNIZED GESTURE</div>
-                    <div class="gesture-name">{icon} {cur_gesture}</div>
-                    <div style="color:#888;font-size:0.80rem;">smoothed: {cur_smoothed}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+            # Clean Google STUN configuration (minimal latency, no bloat)
+            rtc_config = RTCConfiguration(
+                {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
             )
 
-            # Velocity
-            velocity_placeholder.markdown(
-                f"**Motion velocity:** `{cur_vel:.5f}` "
-                f"(threshold: `{vel_threshold:.3f}`)"
+            webrtc_ctx = webrtc_streamer(
+                key="gesture-control-webrtc",
+                mode=WebRtcMode.SENDRECV,
+                rtc_configuration=rtc_config,
+                media_stream_constraints={"video": True, "audio": False},
+                video_processor_factory=WebRtcGestureProcessor,
+                async_processing=True,
             )
 
-            # Confidence bar
-            confidence_placeholder.progress(
-                min(max(cur_conf, 0.0), 1.0),
-                text=f"Confidence: {cur_conf:.1%}",
-            )
+            if webrtc_ctx.video_processor:
+                webrtc_ctx.video_processor.update_settings(**current_settings)
 
-            # Last action
-            action_placeholder.markdown(
-                f"""
-                <div class="metric-card" style="border-left-color:#2196F3;">
-                    <div style="color:#AAAAAA;font-size:0.85rem;">LAST TRIGGERED ACTION</div>
-                    <div class="gesture-name" style="color:#64B5F6;">{cur_action}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+            # Manual activation button
+            if webrtc_ctx.video_processor:
+                if st.button("🎙️ Start Listening (Manual)"):
+                    webrtc_ctx.video_processor.manual_activate()
+                    st.success(f"Listening activated for {listen_window:.0f}s — perform a gesture now!")
 
-            # Recent action history
-            if history:
-                history_placeholder.markdown("### 🕒 Recent Actions")
-                lines = []
-                for item in reversed(history[-5:]):
-                    lines.append(
-                        f"- **{item['time']}**: `{item['gesture']}` "
-                        f"({item['confidence']}) → **{item['action']}**"
+        with col_info:
+            st.subheader("📊 Recognition Status")
+
+            state_ph   = st.empty()
+            gesture_ph = st.empty()
+            vel_ph     = st.empty()
+            conf_ph    = st.empty()
+            action_ph  = st.empty()
+            history_ph = st.empty()
+
+            if webrtc_ctx.video_processor:
+                engine = webrtc_ctx.video_processor.engine
+                with engine.lock:
+                    cur_state    = engine.latest_state
+                    cur_gesture  = engine.latest_gesture
+                    cur_conf     = engine.latest_confidence
+                    cur_action   = engine.latest_action
+                    cur_vel      = engine.latest_velocity
+                    cur_smoothed = engine.latest_smoothed
+                    history      = list(engine.action_history)
+
+                # State badge
+                css_cls = "state-listening" if cur_state == "LISTENING" else "state-inactive"
+                emoji   = STATE_EMOJI.get(cur_state, "⚫")
+                state_ph.markdown(
+                    f'<div class="metric-card" style="border-left-color:#555;">'
+                    f'<div style="color:#aaa;font-size:0.85rem">SYSTEM STATE</div>'
+                    f'<div class="{css_cls}" style="font-size:1.6rem">{emoji} {cur_state}</div>'
+                    f'</div>', unsafe_allow_html=True,
+                )
+
+                # Gesture display
+                icon = GESTURE_ACTION_MAP.get(cur_gesture, {}).get("icon", "✋")
+                gesture_ph.markdown(
+                    f'<div class="metric-card">'
+                    f'<div style="color:#aaa;font-size:0.85rem">RECOGNIZED GESTURE</div>'
+                    f'<div class="gesture-name">{icon} {cur_gesture}</div>'
+                    f'<div style="color:#888;font-size:0.80rem">smoothed: {cur_smoothed}</div>'
+                    f'</div>', unsafe_allow_html=True,
+                )
+
+                vel_ph.markdown(f"**Motion Velocity:** `{cur_vel:.5f}` (threshold: `{vel_threshold:.3f}`)")
+                conf_ph.progress(min(max(cur_conf, 0.0), 1.0), text=f"Confidence: {cur_conf:.1%}")
+
+                action_ph.markdown(
+                    f'<div class="metric-card" style="border-left-color:#2196F3;">'
+                    f'<div style="color:#aaa;font-size:0.85rem">LAST TRIGGERED ACTION</div>'
+                    f'<div class="gesture-name" style="color:#64B5F6">{cur_action}</div>'
+                    f'</div>', unsafe_allow_html=True,
+                )
+
+                if history:
+                    history_ph.markdown("### 🕒 Recent Actions")
+                    lines = [f"- **{h['time']}**: `{h['gesture']}` ({h['confidence']}) → **{h['action']}**"
+                             for h in reversed(history[-5:])]
+                    history_ph.markdown("\n".join(lines))
+            else:
+                state_ph.info("Camera is offline. Click **START** on the video feed to begin recognition.")
+                conf_ph.progress(0, text="Confidence: 0.0%")
+                action_ph.markdown(
+                    """
+                    <div class="metric-card" style="border-left-color:#777;">
+                        <div style="color:#aaa;font-size:0.85rem">LAST TRIGGERED ACTION</div>
+                        <div class="gesture-name" style="color:#AAA;">Awaiting Stream</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+    # ------------------------------------------------------------------
+    # MODE B: OpenCV Direct Desktop Webcam (Bulletproof Fallback)
+    # ------------------------------------------------------------------
+    else:
+        with col_video:
+            st.subheader("📹 OpenCV Direct Desktop Camera")
+            st.caption("Bypasses WebRTC and browser permissions. Connects directly to your webcam.")
+
+            run_direct = st.checkbox("▶️ Start Direct Camera Stream", value=True)
+            frame_window = st.empty()
+
+        with col_info:
+            st.subheader("📊 Recognition Status")
+            state_ph   = st.empty()
+            gesture_ph = st.empty()
+            vel_ph     = st.empty()
+            conf_ph    = st.empty()
+            action_ph  = st.empty()
+
+        if run_direct:
+            if "direct_engine" not in st.session_state:
+                st.session_state.direct_engine = GestureEngine(**current_settings)
+
+            engine = st.session_state.direct_engine
+            engine.update_settings(**current_settings)
+
+            with col_video:
+                if st.button("🎙️ Start Listening (Manual)", key="direct_listen"):
+                    engine.manual_activate()
+
+            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(0)
+
+            if not cap.isOpened():
+                frame_window.error("❌ Could not open webcam index 0. Make sure no other app is using it.")
+            else:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+                stop_camera = st.button("⏹️ Stop Camera", key="stop_cam_btn")
+                while cap.isOpened() and not stop_camera:
+                    ret, frame = cap.read()
+                    if not ret:
+                        time.sleep(0.01)
+                        continue
+
+                    frame = cv2.flip(frame, 1)
+                    annotated = engine.process_bgr_frame(frame)
+                    frame_window.image(
+                        cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                        channels="RGB",
+                        use_column_width=True,
                     )
-                history_placeholder.markdown("\n".join(lines))
 
-            # Debug log viewer
-            with st.expander("🐛 Debug Log (last 10 rows)", expanded=False):
-                if os.path.exists(DEBUG_LOG_PATH):
-                    try:
-                        import pandas as pd
-                        df = pd.read_csv(DEBUG_LOG_PATH)
-                        st.dataframe(
-                            df.tail(10)[
-                                ["timestamp", "state", "hand_detected",
-                                 "motion_velocity", "predicted_class",
-                                 "confidence", "smoothed_class", "action_triggered"]
-                            ],
-                            use_container_width=True,
-                        )
-                    except Exception as e:
-                        st.caption(f"Could not load log: {e}")
-                else:
-                    st.caption("debug_log.csv not yet created — start the camera to generate events.")
+                    with engine.lock:
+                        cur_state   = engine.latest_state
+                        cur_gesture = engine.latest_gesture
+                        cur_conf    = engine.latest_confidence
+                        cur_action  = engine.latest_action
+                        cur_vel     = engine.latest_velocity
 
+                    emoji = STATE_EMOJI.get(cur_state, "⚫")
+                    state_ph.markdown(
+                        f'<div class="metric-card" style="border-left-color:#555;">'
+                        f'<div style="color:#aaa;font-size:0.85rem">SYSTEM STATE</div>'
+                        f'<div style="font-size:1.6rem">{emoji} {cur_state}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    gesture_ph.markdown(
+                        f'<div class="metric-card"><div style="color:#aaa;font-size:0.85rem">GESTURE</div>'
+                        f'<div class="gesture-name">{cur_gesture}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    vel_ph.markdown(f"**Velocity:** `{cur_vel:.5f}`")
+                    conf_ph.progress(min(max(cur_conf, 0.0), 1.0), text=f"Confidence: {cur_conf:.1%}")
+                    action_ph.markdown(
+                        f'<div class="metric-card" style="border-left-color:#2196F3;">'
+                        f'<div style="color:#aaa;font-size:0.85rem">ACTION</div>'
+                        f'<div class="gesture-name" style="color:#64B5F6">{cur_action}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    time.sleep(0.02)
+
+                cap.release()
         else:
-            state_placeholder.info("Camera offline. Click **START** on the video feed to begin.")
-            confidence_placeholder.progress(0, text="Confidence: 0.0%")
-            action_placeholder.markdown(
-                """
-                <div class="metric-card" style="border-left-color:#777;">
-                    <div style="color:#AAAAAA;font-size:0.85rem;">LAST TRIGGERED ACTION</div>
-                    <div class="gesture-name" style="color:#AAA;">Awaiting Stream</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+            frame_window.info("Check **Start Direct Camera Stream** to launch the local webcam.")
 
-        with st.expander("💡 How to Use", expanded=False):
-            st.markdown(
-                f"""
-                1. **Click START** on the video feed to turn on the camera.
-                2. **Hold an open palm** toward the camera for **{PALM_HOLD_SECONDS:.1f}s** (watch the yellow progress bar).
-                3. The state changes to **🟡 LISTENING** — you have **{LISTEN_WINDOW_SECONDS:.0f}s** to perform a gesture.
-                4. After a gesture is confirmed the system returns to **⚫ INACTIVE**.
-                5. Use **Start Listening (Manual)** button to skip palm activation.
-                6. Adjust sliders to tune sensitivity for your environment.
+    # ------------------------------------------------------------------
+    # Footer Utilities: Debug Log & Help
+    # ------------------------------------------------------------------
+    st.divider()
+    with st.expander("🐛 Debug Log (last 10 rows)", expanded=False):
+        if os.path.exists(DEBUG_LOG_PATH):
+            try:
+                import pandas as pd
+                df = pd.read_csv(DEBUG_LOG_PATH)
+                st.dataframe(
+                    df.tail(10)[[
+                        "timestamp", "state", "hand_detected", "motion_velocity",
+                        "predicted_class", "confidence", "smoothed_class", "action_triggered",
+                    ]],
+                    use_container_width=True,
+                )
+            except Exception as ex:
+                st.caption(f"Log preview error: {ex}")
+        else:
+            st.caption("debug_log.csv has not been created yet — perform gestures to generate events.")
 
-                **Safety:** Move your mouse to any screen corner to abort PyAutoGUI actions.
-                You can also uncheck *Enable PyAutoGUI Actions* to test recognition without firing keys.
-                """
-            )
+    with st.expander("💡 Gesture Control User Guide", expanded=False):
+        st.markdown(
+            f"""
+            ### How to Control Your PC Hands-Free:
+            1. **Activate:** Hold an **open palm 🖐️** (at least 3 fingers spread out) in front of the camera for **{palm_hold:.1f}s**.
+               - Watch the **yellow progress bar** fill up in the top-left HUD.
+               - Once filled, state switches to **🟡 LISTENING**.
+            2. **Perform Gesture:** You have **{listen_window:.0f}s** to do a gesture (e.g. Swipe Left/Right to change tabs, Thumb Up for Enter).
+               - Once confirmed, the system executes the action and resets automatically to **⚫ INACTIVE**.
+            3. **Cancel Early:** If you don't want to perform an action, hold a **closed fist ✊** for **{FIST_HOLD_SECONDS:.1f}s** to cancel and return to INACTIVE.
+            4. **Manual Activation:** Press the **Start Listening (Manual)** button to activate immediately without the palm gesture.
+            5. **Camera Fallback:** If your browser has WebRTC issues or blocks camera permissions, use the **OpenCV (Direct Desktop Webcam)** mode in the sidebar!
+            """
+        )
 
 
 if __name__ == "__main__":

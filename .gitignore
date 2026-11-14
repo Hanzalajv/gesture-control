@@ -72,6 +72,7 @@ gesture_model_keras3_backup.h5
 *.tmp
 *.bak
 *.log
+debug_log.csv
 
 # Large datasets & numpy binary dumps (hosted on Kaggle)
 *.npy
