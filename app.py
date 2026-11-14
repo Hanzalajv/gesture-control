@@ -46,7 +46,7 @@ NUM_COORDS              = 63       # 21 landmarks * 3 (x, y, z)
 
 STEP_FRAMES             = 10       # Run inference every N frames
 PALM_HOLD_SECONDS       = 0.5      # Hold open palm this long to activate
-FIST_HOLD_SECONDS       = 0.5      # Hold closed fist this long to cancel/stop
+THUMB_DOWN_HOLD_SECONDS = 0.5      # Hold thumbs down this long to stop listening
 LISTEN_WINDOW_SECONDS   = 8.0      # Duration of LISTENING state before timeout
 MIN_MOTION_VELOCITY     = 0.005    # Minimum hand movement to classify
 SWIPE_AXIS_RATIO        = 0.60     # Displacement dominance along target axis
@@ -104,8 +104,8 @@ GESTURE_ACTION_MAP = {
         "icon": "👍",
     },
     "Thumb Down": {
-        "description": "Press Escape",
-        "action": lambda: pyautogui.press("esc"),
+        "description": "Stop Listening (Cancel)",
+        "action": None,
         "icon": "👎",
     },
     "Stop Sign": {
@@ -257,10 +257,11 @@ def is_palm_open(landmarks) -> bool:
     return sum([idx_ext, mid_ext, rng_ext, pnk_ext]) >= 3
 
 
-def is_fist_closed(landmarks) -> bool:
+def is_thumb_down(landmarks) -> bool:
     """
-    Return True when at least 3 of 4 fingers are curled toward the palm.
-    Used as the natural STOP/CANCEL gesture while in LISTENING state.
+    Return True when thumb is extended downwards and other fingers are curled.
+    In normalized coordinates, y increases downwards, so thumb tip (lm[4].y) > wrist.y.
+    Used as the STOP/CANCEL gesture while in LISTENING state.
     """
     if not landmarks or len(landmarks) < 21:
         return False
@@ -269,12 +270,17 @@ def is_fist_closed(landmarks) -> bool:
         return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
     wrist = landmarks[0]
+    # Thumb tip pointing downwards (y is larger than wrist and thumb MCP)
+    thumb_pointing_down = (landmarks[4].y > landmarks[2].y) and (landmarks[4].y > wrist.y)
+
+    # At least 2 of the 4 other fingers are curled toward the palm
     idx_c = d2(landmarks[8], wrist) < d2(landmarks[6], wrist)
     mid_c = d2(landmarks[12], wrist) < d2(landmarks[10], wrist)
     rng_c = d2(landmarks[16], wrist) < d2(landmarks[14], wrist)
     pnk_c = d2(landmarks[20], wrist) < d2(landmarks[18], wrist)
+    fingers_curled = sum([idx_c, mid_c, rng_c, pnk_c]) >= 2
 
-    return sum([idx_c, mid_c, rng_c, pnk_c]) >= 3
+    return thumb_pointing_down and fingers_curled
 
 
 def compute_motion_velocity(buffer: collections.deque) -> float:
@@ -389,8 +395,8 @@ class GestureEngine:
         # State machine
         self.system_state     = "INACTIVE"   # INACTIVE | LISTENING
         self.listen_start     = 0.0
-        self.palm_hold_start  = None
-        self.fist_hold_start  = None
+        self.palm_hold_start       = None
+        self.thumb_down_hold_start = None
 
         # Buffers & history
         self.frame_buffer          = collections.deque(maxlen=BUFFER_SIZE)
@@ -426,16 +432,16 @@ class GestureEngine:
             self.system_state = "LISTENING"
             self.listen_start = time.monotonic()
             self.smoother.clear()
-            self.palm_hold_start = None
-            self.fist_hold_start = None
+            self.palm_hold_start       = None
+            self.thumb_down_hold_start = None
 
     def reset_to_inactive(self):
-        self.system_state    = "INACTIVE"
-        self.palm_hold_start = None
-        self.fist_hold_start = None
+        self.system_state          = "INACTIVE"
+        self.palm_hold_start       = None
+        self.thumb_down_hold_start = None
         self.frame_buffer.clear()
         self.smoother.clear()
-        self.no_hand_streak  = 0
+        self.no_hand_streak        = 0
 
     def process_bgr_frame(self, img: np.ndarray) -> np.ndarray:
         """Process one BGR video frame in-place and return annotated output."""
@@ -508,15 +514,15 @@ class GestureEngine:
             if (now - self.listen_start) > self.listen_window_cfg:
                 self.reset_to_inactive()
 
-        # 5. Cancellation Gesture: Closed Fist (only when LISTENING)
+        # 5. Cancellation Gesture: Thumbs Down 👎 (only when LISTENING)
         if has_hand and self.system_state == "LISTENING":
-            if is_fist_closed(raw_landmarks):
-                if self.fist_hold_start is None:
-                    self.fist_hold_start = now
-                if (now - self.fist_hold_start) >= FIST_HOLD_SECONDS:
+            if is_thumb_down(raw_landmarks):
+                if self.thumb_down_hold_start is None:
+                    self.thumb_down_hold_start = now
+                if (now - self.thumb_down_hold_start) >= THUMB_DOWN_HOLD_SECONDS:
                     self.reset_to_inactive()
             else:
-                self.fist_hold_start = None
+                self.thumb_down_hold_start = None
 
         # 6. Accumulate frame into buffer
         self.frame_buffer.append(frame_features)
@@ -654,14 +660,14 @@ class GestureEngine:
             cv2.putText(img, "PALM HOLD", (14, 48),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1, cv2.LINE_AA)
 
-        # Fist stop progress bar (red/orange)
-        if state == "LISTENING" and self.fist_hold_start is not None:
-            held = now - self.fist_hold_start
-            ratio = min(held / FIST_HOLD_SECONDS, 1.0)
+        # Thumbs down stop progress bar (red/orange)
+        if state == "LISTENING" and self.thumb_down_hold_start is not None:
+            held = now - self.thumb_down_hold_start
+            ratio = min(held / THUMB_DOWN_HOLD_SECONDS, 1.0)
             bar_w = int(w * 0.4 * ratio)
             cv2.rectangle(img, (12, 30), (12 + int(w * 0.4), 38), (60, 60, 60), -1)
             cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 60, 220), -1)
-            cv2.putText(img, "FIST -> STOP", (14, 48),
+            cv2.putText(img, "THUMB DOWN -> STOP", (14, 48),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 120, 255), 1, cv2.LINE_AA)
 
         # Gesture + confidence display
@@ -738,7 +744,7 @@ def main():
     st.markdown('<p class="main-header">✋ Real-Time Gesture Control System</p>', unsafe_allow_html=True)
     st.markdown(
         '<p class="sub-header">Control your PC hands-free using MediaPipe + LSTM. '
-        'Hold an open palm to activate, perform a gesture, or hold a fist to cancel.</p>',
+        'Hold an open palm to activate, perform a gesture, or hold a thumbs down to stop listening.</p>',
         unsafe_allow_html=True,
     )
 
@@ -1062,7 +1068,7 @@ def main():
                - Once filled, state switches to **🟡 LISTENING**.
             2. **Perform Gesture:** You have **{listen_window:.0f}s** to do a gesture (e.g. Swipe Left/Right to change tabs, Thumb Up for Enter).
                - Once confirmed, the system executes the action and resets automatically to **⚫ INACTIVE**.
-            3. **Cancel Early:** If you don't want to perform an action, hold a **closed fist ✊** for **{FIST_HOLD_SECONDS:.1f}s** to cancel and return to INACTIVE.
+            3. **Cancel Early:** If you don't want to perform an action, show a **Thumbs Down 👎** for **{THUMB_DOWN_HOLD_SECONDS:.1f}s** to stop listening and return to INACTIVE.
             4. **Manual Activation:** Press the **Start Listening (Manual)** button to activate immediately without the palm gesture.
             5. **Camera Fallback:** If your browser has WebRTC issues or blocks camera permissions, use the **OpenCV (Direct Desktop Webcam)** mode in the sidebar!
             """
