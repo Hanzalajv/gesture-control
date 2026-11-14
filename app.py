@@ -44,6 +44,7 @@ CONFIDENCE_THRESHOLD    = 0.70    # Min confidence to confirm a gesture
 SMOOTHING_VOTES         = 3       # Consecutive matching windows required
 ACTION_COOLDOWN         = 0.8     # Seconds between executed actions
 NO_HAND_RESET_FRAMES    = 5       # Frames without hand → reset + INACTIVE
+FIST_HOLD_SECONDS       = 0.5     # Hold closed fist this long to stop listening
 
 DEBUG_LOG_PATH = "debug_log.csv"
 LOG_COLUMNS = [
@@ -160,6 +161,30 @@ def log_event(
 # ---------------------------------------------------------
 # Standalone Helper Functions
 # ---------------------------------------------------------
+
+def is_fist_closed(landmarks_list) -> bool:
+    """
+    Return True when at least 3 of the 4 main fingers are curled (closed fist).
+    Opposite of is_palm_open — used as the STOP gesture while LISTENING.
+    """
+    if not landmarks_list or len(landmarks_list) < 21:
+        return False
+
+    lm = landmarks_list
+
+    def dist2d(a, b):
+        return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
+
+    wrist = lm[0]
+
+    # Finger curled: tip CLOSER to wrist than PIP joint
+    index_curl  = dist2d(lm[8],  wrist) < dist2d(lm[6],  wrist)
+    middle_curl = dist2d(lm[12], wrist) < dist2d(lm[10], wrist)
+    ring_curl   = dist2d(lm[16], wrist) < dist2d(lm[14], wrist)
+    pinky_curl  = dist2d(lm[20], wrist) < dist2d(lm[18], wrist)
+
+    return sum([index_curl, middle_curl, ring_curl, pinky_curl]) >= 3
+
 
 def is_palm_open(landmarks_list) -> bool:
     """
@@ -349,6 +374,7 @@ class GestureVideoProcessor(VideoProcessorBase):
 
         # --- Palm activation tracking ---
         self.palm_hold_start = None         # monotonic time when palm first detected
+        self.fist_hold_start = None         # monotonic time when fist first detected (stop)
 
         # --- Frame buffer & hand presence ---
         self.frame_buffer      = collections.deque(maxlen=BUFFER_SIZE)
@@ -423,6 +449,7 @@ class GestureVideoProcessor(VideoProcessorBase):
         """Reset buffers and return to INACTIVE (call without lock held)."""
         self.system_state    = "INACTIVE"
         self.palm_hold_start = None
+        self.fist_hold_start = None
         self.frame_buffer.clear()
         self.smoother.clear()
         self.no_hand_streak  = 0
@@ -501,6 +528,16 @@ class GestureVideoProcessor(VideoProcessorBase):
         if self.system_state == "LISTENING":
             if (now - self.listen_start_time) > self.listen_window_cfg:
                 self._reset_to_inactive()
+
+        # ---- 5b. Fist stop gesture (while LISTENING) ----
+        if has_hand and self.system_state == "LISTENING":
+            if is_fist_closed(raw_landmarks):
+                if self.fist_hold_start is None:
+                    self.fist_hold_start = now
+                if (now - self.fist_hold_start) >= FIST_HOLD_SECONDS:
+                    self._reset_to_inactive()   # user cancelled listening
+            else:
+                self.fist_hold_start = None
 
         # ---- 6. Accumulate frame into buffer ----
         self.frame_buffer.append(frame_features)
@@ -645,6 +682,16 @@ class GestureVideoProcessor(VideoProcessorBase):
             cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 220, 255), -1)
             cv2.putText(img, "PALM HOLD", (14, 48),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1, cv2.LINE_AA)
+
+        # Fist stop progress bar (when LISTENING and fist is being held)
+        if state == "LISTENING" and self.fist_hold_start is not None:
+            held  = now - self.fist_hold_start
+            ratio = min(held / FIST_HOLD_SECONDS, 1.0)
+            bar_w = int(w * 0.4 * ratio)
+            cv2.rectangle(img, (12, 30), (12 + int(w * 0.4), 38), (60, 60, 60), -1)
+            cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 60, 220), -1)
+            cv2.putText(img, "FIST → STOP", (14, 48),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 120, 255), 1, cv2.LINE_AA)
 
         # Gesture + confidence (right side)
         if gesture not in ("Waiting...", "No Hand Detected", "none"):
