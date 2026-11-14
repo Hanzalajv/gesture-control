@@ -36,8 +36,8 @@ NUM_LANDMARKS           = 21
 NUM_COORDS              = 63       # 21 * 3 (x, y, z)
 
 STEP_FRAMES             = 10      # Classify every N frames
-PALM_HOLD_SECONDS       = 0.8     # Hold open palm this long to activate
-LISTEN_WINDOW_SECONDS   = 3.0     # Listening window duration (s)
+PALM_HOLD_SECONDS       = 0.5     # Hold open palm this long to activate
+LISTEN_WINDOW_SECONDS   = 8.0     # Listening window duration (s)
 MIN_MOTION_VELOCITY     = 0.005   # Skip classification below this velocity
 SWIPE_AXIS_RATIO        = 0.6     # Min directional ratio for swipe acceptance
 CONFIDENCE_THRESHOLD    = 0.70    # Min confidence to confirm a gesture
@@ -163,40 +163,32 @@ def log_event(
 
 def is_palm_open(landmarks_list) -> bool:
     """
-    Return True when all 5 fingers are extended AND the palm faces the camera.
+    Return True when at least 3 of the 4 main fingers are extended.
+    Relaxed check: no palm-facing requirement (cross-product is unreliable
+    under typical webcam lighting and angles).
     landmarks_list: list of 21 NormalizedLandmark objects (with .x, .y, .z).
     """
     if not landmarks_list or len(landmarks_list) < 21:
         return False
 
-    lm = landmarks_list  # shorthand
+    lm = landmarks_list
 
-    def dist(a, b):
-        return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) ** 0.5
+    def dist2d(a, b):
+        """2-D distance (x,y only) — more stable than 3-D with noisy z."""
+        return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
     wrist = lm[0]
 
-    # Thumb: tip(4) farther from wrist than mcp(2)
-    thumb_ext = dist(lm[4], wrist) > dist(lm[2], wrist)
-    # Index: tip(8) farther from wrist than pip(6)
-    index_ext = dist(lm[8], wrist) > dist(lm[6], wrist)
-    # Middle: tip(12) farther from wrist than pip(10)
-    middle_ext = dist(lm[12], wrist) > dist(lm[10], wrist)
-    # Ring: tip(16) farther from wrist than pip(14)
-    ring_ext = dist(lm[16], wrist) > dist(lm[14], wrist)
-    # Pinky: tip(20) farther from wrist than pip(18)
-    pinky_ext = dist(lm[20], wrist) > dist(lm[18], wrist)
+    # Finger extended: tip farther from wrist than its PIP joint (2-D)
+    index_ext  = dist2d(lm[8],  wrist) > dist2d(lm[6],  wrist)
+    middle_ext = dist2d(lm[12], wrist) > dist2d(lm[10], wrist)
+    ring_ext   = dist2d(lm[16], wrist) > dist2d(lm[14], wrist)
+    pinky_ext  = dist2d(lm[20], wrist) > dist2d(lm[18], wrist)
 
-    all_extended = thumb_ext and index_ext and middle_ext and ring_ext and pinky_ext
-
-    # Palm facing camera: z-component of cross(lm[5]-lm[0], lm[17]-lm[0]) < 0
-    # (MediaPipe: z increases away from camera)
-    ax, ay, az = lm[5].x - lm[0].x, lm[5].y - lm[0].y, lm[5].z - lm[0].z
-    bx, by, bz = lm[17].x - lm[0].x, lm[17].y - lm[0].y, lm[17].z - lm[0].z
-    cross_z = ax * by - ay * bx
-    palm_facing = cross_z < 0
-
-    return all_extended and palm_facing
+    # Require at least 3 of the 4 fingers extended (thumb intentionally excluded
+    # — it moves unpredictably and varies by hand orientation)
+    fingers_extended = sum([index_ext, middle_ext, ring_ext, pinky_ext])
+    return fingers_extended >= 3
 
 
 def compute_motion_velocity(buffer: collections.deque) -> float:
@@ -750,7 +742,7 @@ def main():
             help="How long to hold open palm to enter LISTENING state.",
         )
         listen_window = st.slider(
-            "Listening Window (s)", 1.0, 8.0, LISTEN_WINDOW_SECONDS, 0.5,
+            "Listening Window (s)", 3.0, 15.0, LISTEN_WINDOW_SECONDS, 1.0,
             help="How long the system stays in LISTENING state before timing out.",
         )
 
