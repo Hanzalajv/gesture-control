@@ -487,14 +487,17 @@ class GestureEngine:
                     cv2.circle(img, (px, py), 4, (0, 255, 128), -1)
                     cv2.circle(img, (px, py), 5, (0, 100, 50), 1)
 
-        # 2. Hand presence gate (>5 missing frames -> reset)
+        # 2. Hand presence gate (>5 missing frames -> clear buffer, keep listening)
         if has_hand:
             self.no_hand_streak = 0
         else:
             self.no_hand_streak += 1
 
         if self.no_hand_streak > NO_HAND_RESET_FRAMES:
-            self.reset_to_inactive()
+            self.frame_buffer.clear()
+            self.smoother.clear()
+            self.palm_hold_start       = None
+            self.thumb_down_hold_start = None
 
         # 3. Activation Gate: Open Palm (only when INACTIVE)
         if has_hand and self.system_state == "INACTIVE":
@@ -509,12 +512,8 @@ class GestureEngine:
             else:
                 self.palm_hold_start = None
 
-        # 4. Listening window timeout (default 8s)
-        if self.system_state == "LISTENING":
-            if (now - self.listen_start) > self.listen_window_cfg:
-                self.reset_to_inactive()
-
-        # 5. Cancellation Gesture: Thumbs Down 👎 (only when LISTENING)
+        # 4. Cancellation Gesture: Thumbs Down 👎 (only when LISTENING)
+        # Stays in LISTENING indefinitely until Thumbs Down is shown
         if has_hand and self.system_state == "LISTENING":
             if is_thumb_down(raw_landmarks):
                 if self.thumb_down_hold_start is None:
@@ -573,7 +572,13 @@ class GestureEngine:
                             self.smoother, predicted_class, confidence_val,
                             self.smoothing_votes_cfg, self.confidence_threshold,
                         )
-                        if confirmed and confirmed != "Doing other things":
+                        if confirmed == "Thumb Down":
+                            # Model confirmed Thumbs Down -> Stop listening!
+                            self.reset_to_inactive()
+                            action_triggered = "Stop Listening (Thumbs Down)"
+                            with self.lock:
+                                self.latest_action = "👎 Stopped Listening"
+                        elif confirmed and confirmed != "Doing other things":
                             smoothed_class = confirmed
 
                             # Cooldown check
@@ -599,8 +604,10 @@ class GestureEngine:
                                     except Exception as err:
                                         action_triggered = f"error: {err}"
 
-                                # Reset to inactive after gesture execution
-                                self.reset_to_inactive()
+                                # Clear rolling buffers so the same gesture doesn't repeat,
+                                # but STAY in LISTENING state until Thumbs Down is shown!
+                                self.frame_buffer.clear()
+                                self.smoother.clear()
                 except Exception:
                     predicted_class = "error"
 
@@ -708,6 +715,9 @@ class WebRtcGestureProcessor(VideoProcessorBase):
     def manual_activate(self):
         self.engine.manual_activate()
 
+    def manual_stop(self):
+        self.engine.reset_to_inactive()
+
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
         img = cv2.flip(img, 1)  # Natural mirror
@@ -788,15 +798,12 @@ def main():
             help="Delay between consecutive triggered actions.",
         )
 
-        st.subheader("🖐 Activation Gate")
+        st.subheader("🖐 Activation & Cancellation")
         palm_hold = st.slider(
             "Palm Hold Duration (s)", 0.3, 2.0, PALM_HOLD_SECONDS, 0.1,
             help="Seconds to hold an open palm to enter LISTENING state.",
         )
-        listen_window = st.slider(
-            "Listening Window (s)", 3.0, 15.0, LISTEN_WINDOW_SECONDS, 1.0,
-            help="How long the system stays in LISTENING state before timing out.",
-        )
+        st.caption("✨ **Continuous Listening:** Once activated with an open palm, the system stays listening continuously until you show **Thumbs Down 👎**.")
 
         st.subheader("🏃 Motion Filter")
         vel_threshold = st.slider(
@@ -844,7 +851,6 @@ def main():
         velocity_threshold   = vel_threshold,
         swipe_ratio          = swipe_ratio,
         smoothing_votes      = smoothing_votes,
-        listen_window        = listen_window,
     )
 
     # ------------------------------------------------------------------
@@ -875,11 +881,15 @@ def main():
             if webrtc_ctx.video_processor:
                 webrtc_ctx.video_processor.update_settings(**current_settings)
 
-            # Manual activation button
+            # Manual control buttons
             if webrtc_ctx.video_processor:
-                if st.button("🎙️ Start Listening (Manual)"):
-                    webrtc_ctx.video_processor.manual_activate()
-                    st.success(f"Listening activated for {listen_window:.0f}s — perform a gesture now!")
+                col_btn1, col_btn2 = st.columns(2)
+                with col_btn1:
+                    if st.button("🎙️ Start Listening", use_container_width=True):
+                        webrtc_ctx.video_processor.manual_activate()
+                with col_btn2:
+                    if st.button("🛑 Stop Listening", use_container_width=True):
+                        webrtc_ctx.video_processor.manual_stop()
 
         with col_info:
             st.subheader("📊 Recognition Status")
@@ -977,8 +987,13 @@ def main():
             engine.update_settings(**current_settings)
 
             with col_video:
-                if st.button("🎙️ Start Listening (Manual)", key="direct_listen"):
-                    engine.manual_activate()
+                d_c1, d_c2 = st.columns(2)
+                with d_c1:
+                    if st.button("🎙️ Start Listening", key="direct_listen", use_container_width=True):
+                        engine.manual_activate()
+                with d_c2:
+                    if st.button("🛑 Stop Listening", key="direct_stop", use_container_width=True):
+                        engine.reset_to_inactive()
 
             cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
             if not cap.isOpened():
