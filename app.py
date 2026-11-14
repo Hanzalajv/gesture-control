@@ -304,44 +304,59 @@ def update_temporal_smoother(
 
 
 # ---------------------------------------------------------
-# Resource Loading (Cached)
+# Resource Loading — module-level globals (loaded once in main thread)
+# Using plain globals instead of @st.cache_resource so the background
+# webrtc worker thread can access them without a Streamlit context.
 # ---------------------------------------------------------
 
-@st.cache_resource
-def load_gesture_model():
-    candidates = ["gesture_model_legacy.h5", "gesture_model.h5"]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                model = tf.keras.models.load_model(path)
-                return model, path
-            except Exception:
-                continue
-    raise FileNotFoundError("Could not find a valid gesture model .h5 file.")
+_GESTURE_MODEL    = None
+_MODEL_NAME       = None
+_LABEL_MAPPING    = None
+_HAND_LANDMARKER  = None
 
 
-@st.cache_resource
-def load_label_mapping():
-    mapping_path = "label_mapping.json"
-    if not os.path.exists(mapping_path):
-        raise FileNotFoundError(f"Missing {mapping_path}")
-    with open(mapping_path, "r") as f:
-        data = json.load(f)
-    return data["idx_to_label"]
+def _load_all_resources():
+    """
+    Called once from main() (main thread) before webrtc_streamer.
+    Populates module-level globals so GestureVideoProcessor.__init__
+    (which runs in a background thread) can reference them directly.
+    """
+    global _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
 
+    if _GESTURE_MODEL is None:
+        candidates = ["gesture_model_legacy.h5", "gesture_model.h5"]
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    _GESTURE_MODEL = tf.keras.models.load_model(path)
+                    _MODEL_NAME    = path
+                    break
+                except Exception:
+                    continue
+        if _GESTURE_MODEL is None:
+            raise FileNotFoundError("Could not find a valid gesture model .h5 file.")
 
-@st.cache_resource
-def init_hand_landmarker():
-    task_path = "hand_landmarker.task"
-    if not os.path.exists(task_path):
-        raise FileNotFoundError(f"Missing {task_path}")
-    base_options = python.BaseOptions(model_asset_path=task_path)
-    options = vision.HandLandmarkerOptions(
-        base_options=base_options,
-        num_hands=1,
-        running_mode=vision.RunningMode.IMAGE,
-    )
-    return vision.HandLandmarker.create_from_options(options)
+    if _LABEL_MAPPING is None:
+        mapping_path = "label_mapping.json"
+        if not os.path.exists(mapping_path):
+            raise FileNotFoundError(f"Missing {mapping_path}")
+        with open(mapping_path, "r") as f:
+            data = json.load(f)
+        _LABEL_MAPPING = data["idx_to_label"]
+
+    if _HAND_LANDMARKER is None:
+        task_path = "hand_landmarker.task"
+        if not os.path.exists(task_path):
+            raise FileNotFoundError(f"Missing {task_path}")
+        base_options = python.BaseOptions(model_asset_path=task_path)
+        options = vision.HandLandmarkerOptions(
+            base_options=base_options,
+            num_hands=1,
+            running_mode=vision.RunningMode.IMAGE,
+        )
+        _HAND_LANDMARKER = vision.HandLandmarker.create_from_options(options)
+
+    return _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
 
 
 # ---------------------------------------------------------
@@ -410,10 +425,11 @@ class GestureVideoProcessor(VideoProcessorBase):
         self.smoothing_votes_cfg   = SMOOTHING_VOTES
         self.listen_window_cfg     = LISTEN_WINDOW_SECONDS
 
-        # --- Pre-load resources ---
-        self.model, self.model_name = load_gesture_model()
-        self.mapping  = load_label_mapping()
-        self.detector = init_hand_landmarker()
+        # --- Resources (pre-loaded in main thread, safe to reference here) ---
+        self.model      = _GESTURE_MODEL
+        self.model_name = _MODEL_NAME
+        self.mapping    = _LABEL_MAPPING
+        self.detector   = _HAND_LANDMARKER
 
     # ------------------------------------------------------------------
     def update_settings(
@@ -749,11 +765,10 @@ def main():
         unsafe_allow_html=True,
     )
 
-    # Verify resources
+    # Load all resources in the main (Streamlit) thread so the background
+    # webrtc worker thread can safely reference the module globals.
     try:
-        model, model_file = load_gesture_model()
-        labels            = load_label_mapping()
-        _detector         = init_hand_landmarker()
+        model, model_file, _, _ = _load_all_resources()
     except Exception as e:
         st.error(f"Initialization error: {e}")
         st.stop()
@@ -813,7 +828,7 @@ def main():
         st.divider()
 
         st.subheader("🤖 Model Info")
-        st.caption(f"**Model:** `{model_file}`")
+        st.caption(f"**Model:** `{_MODEL_NAME}`")
         st.caption("**Architecture:** 2-layer LSTM + Dense (Keras 2 / TF 2.13)")
         st.caption("**Input Shape:** `(37 frames, 63 coords)`")
 
@@ -839,7 +854,12 @@ def main():
         )
 
         rtc_config = RTCConfiguration(
-            {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+            {"iceServers": [
+                {"urls": ["stun:stun.l.google.com:19302"]},
+                {"urls": ["stun:stun1.l.google.com:19302"]},
+                {"urls": ["stun:stun2.l.google.com:19302"]},
+                {"urls": ["stun:stun.cloudflare.com:3478"]},
+            ]}
         )
 
         webrtc_ctx = webrtc_streamer(
