@@ -6,12 +6,18 @@ import os
 import threading
 import time
 
+# Suppress TensorFlow and MediaPipe/glog noise before any imports
+os.environ["TF_CPP_MIN_LOG_LEVEL"]    = "3"   # hides INFO + WARNING from TF C++ layer
+os.environ["GLOG_minloglevel"]         = "3"   # hides MediaPipe glog warnings
+os.environ["TF_ENABLE_ONEDNN_OPTS"]   = "0"   # suppresses oneDNN info messages
+
 import av
 import cv2
 import numpy as np
 import pyautogui
 import streamlit as st
 import tensorflow as tf
+tf.get_logger().setLevel("ERROR")     # silence TF Python logger too
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
