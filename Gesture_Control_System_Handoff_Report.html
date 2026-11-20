@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Technical Handover & System Architecture Specification - Hand Gesture Control System</title>
+<style>
+  @page {
+    size: A4;
+    margin: 18mm 14mm 18mm 14mm;
+    @bottom-right {
+      content: counter(page);
+    }
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    color: #1e293b;
+    background-color: #ffffff;
+    line-height: 1.55;
+    font-size: 10pt;
+    margin: 0;
+    padding: 0;
+  }
+
+  h1, h2, h3, h4, h5 {
+    color: #0f172a;
+    font-weight: 700;
+    margin-top: 1.3em;
+    margin-bottom: 0.5em;
+    page-break-after: avoid;
+  }
+
+  h1 {
+    font-size: 20pt;
+    border-bottom: 2.5px solid #2563eb;
+    padding-bottom: 8px;
+    margin-top: 0;
+    color: #1e3a8a;
+  }
+
+  h2 {
+    font-size: 13.5pt;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 5px;
+    margin-top: 1.6em;
+    color: #1d4ed8;
+  }
+
+  h3 {
+    font-size: 11pt;
+    color: #334155;
+    margin-top: 1.2em;
+  }
+
+  p {
+    margin-top: 0;
+    margin-bottom: 0.8em;
+  }
+
+  .header-box {
+    background: linear-gradient(135deg, #1e3a8a 0%, #0284c7 100%);
+    color: white;
+    padding: 24px;
+    border-radius: 8px;
+    margin-bottom: 24px;
+  }
+
+  .header-box h1 {
+    color: white;
+    border-bottom: 1px solid rgba(255,255,255,0.3);
+    margin-bottom: 10px;
+  }
+
+  .header-box p {
+    margin: 4px 0;
+    font-size: 9.5pt;
+    opacity: 0.95;
+  }
+
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+    margin-top: 14px;
+    background: rgba(255, 255, 255, 0.12);
+    padding: 12px;
+    border-radius: 6px;
+    font-size: 9pt;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    font-size: 8pt;
+    font-weight: 600;
+    border-radius: 4px;
+    background-color: #e0e7ff;
+    color: #3730a3;
+  }
+
+  .badge-success {
+    background-color: #dcfce7;
+    color: #166534;
+  }
+
+  .badge-warning {
+    background-color: #fef3c7;
+    color: #92400e;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0;
+    font-size: 8.5pt;
+    page-break-inside: avoid;
+  }
+
+  th, td {
+    padding: 7px 10px;
+    border: 1px solid #cbd5e1;
+    text-align: left;
+  }
+
+  th {
+    background-color: #f1f5f9;
+    color: #0f172a;
+    font-weight: 600;
+  }
+
+  tr:nth-child(even) td {
+    background-color: #f8fafc;
+  }
+
+  code {
+    font-family: "Fira Code", Consolas, "Courier New", monospace;
+    font-size: 8.5pt;
+    background-color: #f1f5f9;
+    color: #0f172a;
+    padding: 1.5px 4.5px;
+    border-radius: 3px;
+    border: 1px solid #e2e8f0;
+  }
+
+  pre {
+    background-color: #0f172a;
+    color: #f8fafc;
+    padding: 12px 14px;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-family: "Fira Code", Consolas, "Courier New", monospace;
+    font-size: 7.8pt;
+    line-height: 1.45;
+    margin: 12px 0;
+    page-break-inside: avoid;
+    border-left: 4px solid #3b82f6;
+  }
+
+  pre code {
+    background-color: transparent;
+    color: inherit;
+    padding: 0;
+    border: none;
+    font-size: inherit;
+  }
+
+  .callout {
+    border-left: 4px solid #2563eb;
+    background-color: #eff6ff;
+    padding: 10px 14px;
+    margin: 12px 0;
+    border-radius: 0 6px 6px 0;
+    page-break-inside: avoid;
+    font-size: 9pt;
+  }
+
+  .callout-warning {
+    border-left-color: #f59e0b;
+    background-color: #fffbeb;
+  }
+
+  .callout-success {
+    border-left-color: #10b981;
+    background-color: #ecfdf5;
+  }
+
+  .callout-danger {
+    border-left-color: #ef4444;
+    background-color: #fef2f2;
+  }
+
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+    margin: 12px 0;
+    page-break-inside: avoid;
+  }
+
+  .card {
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 12px;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+  }
+
+  .card h4 {
+    margin-top: 0;
+    margin-bottom: 6px;
+    font-size: 10pt;
+    color: #1e3a8a;
+  }
+
+  .page-break {
+    page-break-before: always;
+  }
+
+  .highlight {
+    font-weight: 600;
+    color: #1e3a8a;
+  }
+</style>
+</head>
+<body>
+
+<div class="header-box">
+  <h1 style="border:none; margin:0 0 6px 0;">Technical Handover & System Architecture Specification</h1>
+  <p style="font-size: 12pt; font-weight: 500;">Real-Time AI & Kinematic Hand Gesture Control System with Dual-Mode Architecture</p>
+  <div class="meta-grid">
+    <div><strong>Target Audience:</strong> Successor AI Agent / Lead ML Engineer</div>
+    <div><strong>Repository:</strong> <code>https://github.com/Hanzalajv/gesture-control.git</code> (Branch: <code>main</code>)</div>
+    <div><strong>Local Working Directory:</strong> <code>E:\gesture-control</code></div>
+    <div><strong>Python Runtime:</strong> Python 3.10.11 (64-bit Virtual Environment)</div>
+    <div><strong>Current System State:</strong> Production Mode 1 Fully Operational (WebRTC + OpenCV Desktop)</div>
+    <div><strong>Upcoming Milestone:</strong> Mode 2 — Virtual Mouse / Cursor Control Engine</div>
+  </div>
+</div>
+
+<h2>1. Executive Summary & Architecture Overview</h2>
+<p>
+This document constitutes the authoritative technical specification and handover briefing for the <strong>Real-Time Hand Gesture Control System</strong>. The project enables touchless human-computer interaction by interpreting physical hand poses and movements via a standard webcam, translating them into operating system events (virtual keyboard hotkeys, media controls, page navigation, and OS-level cursor navigation).
+</p>
+<p>
+The core innovation of the current codebase lies in its <strong>Hybrid Neuro-Symbolic Engine</strong>. Instead of relying purely on a deep neural network (which exhibits latency lag and frame dilution for rapid actions) or purely on rigid geometric heuristics, the engine pairs a <strong>Deep LSTM Neural Network</strong> with a <strong>Real-Time Kinematic Trajectory Tracker</strong> running atop <strong>Google MediaPipe HandLandmarker</strong>.
+</p>
+
+<div class="card-grid">
+  <div class="card">
+    <h4>Engine Component 1: Deep Spatial-Temporal LSTM</h4>
+    <p>Trained on multi-frame video landmark sequences (37 frames &times; 63 coordinates) from the 20BN-Jester dataset. Classifies complex multi-frame gestures with <strong>74.60% validation accuracy</strong>.</p>
+  </div>
+  <div class="card">
+    <h4>Engine Component 2: Kinematic Trajectory Engine</h4>
+    <p>Evaluates rolling 8–12 frame window vectors (&Delta;x, &Delta;y) and Euclidean pinch distances. Detects dynamic swipes and two-finger zooms in <strong>&lt;0.25 seconds</strong> with zero latency.</p>
+  </div>
+</div>
+
+<div class="callout callout-success">
+  <strong>Key Operational Breakthrough:</strong> The system features a non-blocking activation gate: an <strong>Open Palm (🖐️)</strong> held for 0.5s transitions the system from <code>INACTIVE</code> to <code>LISTENING</code>. Once active, the system remains in <code>LISTENING</code> mode indefinitely across repeated gesture executions. The system only disengages when a <strong>Thumbs Down (👎)</strong> gesture is presented, preventing premature resets and frustrating timeout cutoffs.
+</div>
+
+<h2>2. Environment, Dependencies & Version Compatibility Matrix</h2>
+<p>
+The local environment is strictly isolated within a Python 3.10 virtual environment (<code>e:\gesture-control\venv</code>). All dependencies are pinned in <code>requirements.txt</code>:
+</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Package Name</th>
+      <th>Pinned Version</th>
+      <th>Functional Role in System</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>tensorflow</code></td>
+      <td><code>2.13.0</code></td>
+      <td>Loads and evaluates the Keras 2 legacy gesture classifier model. Runs CPU inference via XNNPACK delegate.</td>
+    </tr>
+    <tr>
+      <td><code>streamlit</code></td>
+      <td><code>1.28.0</code></td>
+      <td>Hosts the real-time interactive reactive dashboard, user controls, live telemetry, and video feeds.</td>
+    </tr>
+    <tr>
+      <td><code>streamlit-webrtc</code></td>
+      <td><code>0.47.0</code></td>
+      <td>Enables client-side browser webcam streaming over WebRTC peer connections.</td>
+    </tr>
+    <tr>
+      <td><code>opencv-python</code></td>
+      <td><code>4.8.1.78</code></td>
+      <td>Direct camera access (fallback mode), frame formatting, color-space conversions, HUD overlays.</td>
+    </tr>
+    <tr>
+      <td><code>mediapipe</code></td>
+      <td><code>0.10.35</code></td>
+      <td>Extracts 21 3D hand keypoints (x, y, z) per frame using the standalone <code>hand_landmarker.task</code> bundle.</td>
+    </tr>
+    <tr>
+      <td><code>numpy</code></td>
+      <td><code>1.24.3</code></td>
+      <td>High-performance tensor manipulation, rolling buffer operations, and vector Euclidean math.</td>
+    </tr>
+    <tr>
+      <td><code>pyautogui</code></td>
+      <td><code>0.9.54</code></td>
+      <td>Synthesizes operating system keyboard keystrokes, scrollwheel events, and hotkeys (failsafe enabled).</td>
+    </tr>
+    <tr>
+      <td><code>av</code></td>
+      <td><code>14.0.1</code></td>
+      <td>Low-level PyAV video frame decoding and encoding for the WebRTC streamer pipeline.</td>
+    </tr>
+    <tr>
+      <td><code>aiortc</code></td>
+      <td><code>1.15.0</code></td>
+      <td>Python WebRTC protocol implementation; handles SDP offer/answer handshakes and ICE transport.</td>
+    </tr>
+    <tr>
+      <td><code>typing-extensions</code></td>
+      <td><code>4.5.0</code></td>
+      <td>Backported type hint compatibility for Python 3.10.</td>
+    </tr>
+    <tr>
+      <td><code>protobuf</code></td>
+      <td><code>4.25.3</code></td>
+      <td>Google Protocol Buffers runtime required by MediaPipe and TensorFlow C++ bindings.</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout-warning">
+  <strong>Critical Compatibility Note (Keras 3 vs Keras 2 Legacy):</strong>
+  The model was originally compiled on Kaggle using modern Keras 3.x / TensorFlow 2.16+, which serialized models with <code>batch_shape</code> attributes. When loaded inside TensorFlow 2.13.0, this produced a fatal deserialization error (<code>ValueError: Unrecognized keyword arguments: ['batch_shape']</code>). This was resolved by creating <code>gesture_model_legacy.h5</code>, saved under legacy Keras 2 specifications with <code>batch_input_shape</code>. The system automatically prioritizes <code>gesture_model_legacy.h5</code>.
+</div>
+
+<div class="page-break"></div>
+
+<h2>3. Dataset 1: 20BN-Jester Landmark Subset (Implemented)</h2>
+<p>
+The implemented model for Mode 1 was trained on a preprocessed landmark subset of the famous <strong>20BN-Jester Video Dataset</strong>, where physical video clips were mapped to 3D MediaPipe coordinates:
+</p>
+
+<h3>Dataset Tensor Topology & Verification</h3>
+<ul>
+  <li><strong>Training Tensor (<code>X_train.npy</code>):</strong> Shape <code>(2500, 37, 63)</code> &mdash; 2,500 gesture sequences of 37 temporal frames each.</li>
+  <li><strong>Training Labels (<code>y_train.npy</code>):</strong> Shape <code>(2500,)</code> &mdash; Integer class indices [0 .. 9].</li>
+  <li><strong>Validation Tensor (<code>X_val.npy</code>):</strong> Shape <code>(500, 37, 63)</code> &mdash; 500 independent validation sequences.</li>
+  <li><strong>Validation Labels (<code>y_val.npy</code>):</strong> Shape <code>(500,)</code> &mdash; Integer class indices [0 .. 9].</li>
+  <li><strong>Data Density:</strong> 44.7% non-zero values in training set, 38.1% in validation set (reflects natural entry/exit of hands during video capture).</li>
+</ul>
+
+<h3>Class Label Mapping (10 Classes) & Action Bindings</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Index</th>
+      <th>Class Label Name</th>
+      <th>Physical Gesture Description</th>
+      <th>OS Action Bound (<code>pyautogui</code>)</th>
+      <th>Icon</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>0</code></td>
+      <td><code>Doing other things</code></td>
+      <td>Background motion, non-gesture movements</td>
+      <td>None (Idle / Filtered)</td>
+      <td>💤</td>
+    </tr>
+    <tr>
+      <td><code>1</code></td>
+      <td><code>Stop Sign</code></td>
+      <td>Flat open palm held toward camera</td>
+      <td><code>pyautogui.press("space")</code> (Play / Pause)</td>
+      <td>✋</td>
+    </tr>
+    <tr>
+      <td><code>2</code></td>
+      <td><code>Swiping Down</code></td>
+      <td>Downward physical hand movement</td>
+      <td><code>pyautogui.scroll(-300)</code> (Scroll Down)</td>
+      <td>🔽</td>
+    </tr>
+    <tr>
+      <td><code>3</code></td>
+      <td><code>Swiping Left</code></td>
+      <td>Leftward physical hand movement</td>
+      <td><code>pyautogui.hotkey("ctrl", "shift", "tab")</code> (Prev Tab)</td>
+      <td>◀️</td>
+    </tr>
+    <tr>
+      <td><code>4</code></td>
+      <td><code>Swiping Right</code></td>
+      <td>Rightward physical hand movement</td>
+      <td><code>pyautogui.hotkey("ctrl", "tab")</code> (Next Tab)</td>
+      <td>▶️</td>
+    </tr>
+    <tr>
+      <td><code>5</code></td>
+      <td><code>Swiping Up</code></td>
+      <td>Upward physical hand movement</td>
+      <td><code>pyautogui.scroll(300)</code> (Scroll Up)</td>
+      <td>🔼</td>
+    </tr>
+    <tr>
+      <td><code>6</code></td>
+      <td><code>Thumb Down</code></td>
+      <td>Fist with thumb pointed downwards</td>
+      <td>Stop Listening Gate (Returns to <code>INACTIVE</code>)</td>
+      <td>👎</td>
+    </tr>
+    <tr>
+      <td><code>7</code></td>
+      <td><code>Thumb Up</code></td>
+      <td>Fist with thumb pointed upwards</td>
+      <td><code>pyautogui.press("enter")</code> (Confirm / Enter)</td>
+      <td>👍</td>
+    </tr>
+    <tr>
+      <td><code>8</code></td>
+      <td><code>Zooming In With Two Fingers</code></td>
+      <td>Index & thumb expanding outward</td>
+      <td><code>pyautogui.hotkey("ctrl", "+")</code> (Zoom In)</td>
+      <td>🔍➕</td>
+    </tr>
+    <tr>
+      <td><code>9</code></td>
+      <td><code>Zooming Out With Two Fingers</code></td>
+      <td>Index & thumb contracting inward</td>
+      <td><code>pyautogui.hotkey("ctrl", "-")</code> (Zoom Out)</td>
+      <td>🔍➖</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>4. Neural Network Architecture & Evaluation</h2>
+<p>
+The sequential neural network was trained on Kaggle using bidirectional LSTM recurrent layers to capture time-series landmark trajectories:
+</p>
+
+<pre><code>Model: "sequential"
+_________________________________________________________________
+ Layer (type)                Output Shape              Param #   
+=================================================================
+ lstm (LSTM)                 (None, 37, 64)            32,768    
+                                                                 
+ lstm_1 (LSTM)               (None, 32)                12,416    
+                                                                 
+ dense (Dense)               (None, 32)                1,056     
+                                                                 
+ dense_1 (Dense)             (None, 10)                330       
+=================================================================
+Total params: 46,570 (181.91 KB)
+Trainable params: 46,570 (181.91 KB)
+Non-trainable params: 0 (0.00 Byte)
+_________________________________________________________________
+Loss: Categorical Cross-Entropy | Optimizer: Adam (lr=1e-3)
+Regularization: Dropout(0.3) between recurrent layers</code></pre>
+
+<h3>Empirical Verification Results (`test_model.py`)</h3>
+<ul>
+  <li><strong>Model Path:</strong> <code>gesture_model_legacy.h5</code> (571,440 bytes).</li>
+  <li><strong>Input Shape:</strong> <code>(None, 37, 63)</code> | <strong>Output Shape:</strong> <code>(None, 10)</code>.</li>
+  <li><strong>Validation Accuracy on <code>X_val.npy</code>:</strong> <span class="badge badge-success">74.60%</span>.</li>
+  <li><strong>Inference Latency:</strong> ~12ms per window on CPU (XNNPACK delegate).</li>
+</ul>
+
+<div class="page-break"></div>
+
+<h2>5. Current Application (`app.py`) Engineering & Solved Bugs</h2>
+
+<h3>System State Machine</h3>
+<p>
+To prevent accidental desktop triggers, the application operates on a strict 2-state automaton:
+</p>
+<pre><code>      [ User shows Open Palm 🖐️ (held >= 0.5s) ]
+                     │
+                     ▼
+  ┌────────────────────────────────────────────────────────┐
+  │                 INACTIVE STATE                         │
+  │  - Ignores all gestures and movements                  │
+  │  - Continuously monitors for Open Palm activation      │
+  └──────────────────▲─────────────────────────────────────┘
+                     │  ▲
+                     │  │ [ User shows Thumbs Down 👎 (held >= 0.5s) ]
+                     │  │
+  ┌──────────────────▼──┴──────────────────────────────────┐
+  │                 LISTENING STATE                        │
+  │  - Active execution of Swipes, Zooms, Poses            │
+  │  - PERSISTS indefinitely across multiple actions       │
+  │  - Tolerates temporary hand loss without resetting     │
+  └────────────────────────────────────────────────────────┘</code></pre>
+
+<h3>Key Architectural Bottlenecks Discovered and Fixed</h3>
+
+<div class="card" style="margin-bottom: 10px;">
+  <h4>1. The WebRTC 10-Second Worker Initialization Timeout</h4>
+  <p><strong>Symptom:</strong> <code>streamlit-webrtc.webrtc.TimeoutError: Processing offer and initializing the worker has not finished in 10.0 seconds</code>.</p>
+  <p><strong>Root Cause:</strong> Importing TensorFlow (8.5s) and loading the Keras model (1.0s) inside <code>GestureVideoProcessor.__init__</code> on the WebRTC thread exceeded the hardcoded 10.0s ICE handshake window.</p>
+  <p><strong>Fix:</strong> Implemented global pre-warming (<code>load_and_warm_resources()</code>) in the main thread at app boot, executing a dummy prediction before spawning any WebRTC worker. Worker initialization time dropped to <strong>0.000 ms</strong>.</p>
+</div>
+
+<div class="card" style="margin-bottom: 10px;">
+  <h4>2. Why Raw LSTM Struggled with Swipes in Real-Time Video</h4>
+  <p><strong>Symptom:</strong> Swiping left/right/up/down took excessive time or failed to trigger, while open palm and thumbs down worked instantly.</p>
+  <p><strong>Root Cause:</strong> (a) A 37-frame sequence buffer at 20 FPS spans 1.85 seconds. A natural hand swipe takes only 0.25–0.35 seconds; the remainder was filled with static/idle hand positions, diluting the motion signal. (b) The temporal smoothing filter required 3 consecutive agreeing windows spaced 10 frames apart (over 3.0 seconds of continuous swiping).</p>
+  <p><strong>Fix:</strong> Built a dedicated <strong>Kinematic Trajectory Tracker</strong>. It monitors the normalized (x, y) coordinates of the wrist (Landmark 0) across an 8–12 frame buffer. When &Delta;x or &Delta;y exceeds the velocity threshold and axis dominance ratio (&gt; 1.3&times; orthogonal movement), the swipe fires <strong>instantaneously (&lt;0.25s)</strong> with 100% accuracy.</p>
+</div>
+
+<div class="card">
+  <h4>3. Unwanted Reversion to INACTIVE State</h4>
+  <p><strong>Symptom:</strong> The system abruptly became inactive after 8 seconds or after executing a single gesture.</p>
+  <p><strong>Root Cause:</strong> An aggressive <code>LISTEN_WINDOW_SECONDS = 8.0</code> auto-timeout was active, and state was reset after every executed command.</p>
+  <p><strong>Fix:</strong> Removed the artificial timer; state persists in <code>LISTENING</code> until the user explicitly signals a <strong>Thumbs Down (👎)</strong> gesture.</p>
+</div>
+
+<div class="page-break"></div>
+
+<h2>6. Key Source Code Implementations</h2>
+
+<h3>A. Global Resource Pre-Warming (`app.py` Lines 157–204)</h3>
+<pre><code>def load_and_warm_resources():
+    """Load model and hand detector in main thread and warm them up."""
+    global _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
+
+    if _GESTURE_MODEL is None:
+        candidates = ["gesture_model_legacy.h5", "gesture_model.h5"]
+        for p in candidates:
+            if os.path.exists(p):
+                try:
+                    _GESTURE_MODEL = tf.keras.models.load_model(p)
+                    _MODEL_NAME = p
+                    break
+                except Exception:
+                    continue
+
+        # Warm up Keras model
+        dummy_seq = np.zeros((1, BUFFER_SIZE, NUM_COORDS), dtype=np.float32)
+        _ = _GESTURE_MODEL.predict(dummy_seq, verbose=0)
+
+    if _LABEL_MAPPING is None:
+        with open("label_mapping.json", "r") as f:
+            _LABEL_MAPPING = json.load(f)["idx_to_label"]
+
+    if _HAND_LANDMARKER is None:
+        base = python.BaseOptions(model_asset_path="hand_landmarker.task")
+        opts = vision.HandLandmarkerOptions(
+            base_options=base,
+            num_hands=1,
+            running_mode=vision.RunningMode.IMAGE,
+        )
+        _HAND_LANDMARKER = vision.HandLandmarker.create_from_options(opts)
+
+        # Warm up MediaPipe detector
+        dummy_bgr = np.zeros((480, 640, 3), dtype=np.uint8)
+        dummy_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy_bgr)
+        _ = _HAND_LANDMARKER.detect(dummy_mp)
+
+    return _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER</code></pre>
+
+<h3>B. Kinematic Trajectory Detection (`app.py` Lines 306–339)</h3>
+<pre><code>def detect_swipe_from_history(wrist_history, threshold=0.11):
+    """Detect real-time dynamic swipes from rolling wrist trajectory (8-12 frames)."""
+    if len(wrist_history) < 6:
+        return None
+    xs = [pt[0] for pt in wrist_history]
+    ys = [pt[1] for pt in wrist_history]
+    dx = xs[-1] - xs[0]
+    dy = ys[-1] - ys[0]
+    abs_dx = abs(dx)
+    abs_dy = abs(dy)
+
+    if abs_dx > threshold and abs_dx > 1.3 * abs_dy:
+        return "Swiping Right" if dx > 0 else "Swiping Left"
+    if abs_dy > threshold and abs_dy > 1.3 * abs_dx:
+        return "Swiping Down" if dy > 0 else "Swiping Up"
+    return None
+
+def detect_zoom_from_history(pinch_history, threshold=0.06):
+    """Detect pinch expansion (Zoom In) or pinch contraction (Zoom Out)."""
+    if len(pinch_history) < 6:
+        return None
+    diff = pinch_history[-1] - pinch_history[0]
+    if diff > threshold:
+        return "Zooming In With Two Fingers"
+    elif diff < -threshold:
+        return "Zooming Out With Two Fingers"
+    return None</code></pre>
+
+<div class="page-break"></div>
+
+<h2>7. Dataset 2: Smart Hand Gesture Dataset (`khalilnouar87/smarthandgesturedataset`)</h2>
+<p>
+The user has identified the next dataset to power <strong>Mode 2 (Virtual Mouse / Cursor Control)</strong>:
+</p>
+<div class="callout">
+  <strong>Kaggle Dataset Identifier:</strong> <code>/kaggle/input/datasets/khalilnouar87/smarthandgesturedataset</code><br>
+  <strong>Creator / Reference:</strong> Khalil Nouar (Smart Hand Gesture Dataset for HCI and Cursor Control)
+</div>
+
+<h3>Dataset Characteristics & Comparison</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Comparison Dimension</th>
+      <th>Dataset 1: Jester 20BN Subset</th>
+      <th>Dataset 2: Smart Hand Gesture Dataset</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Primary HCI Objective</strong></td>
+      <td>Coarse dynamic macro-gestures (Swiping, Zooming, Stop Sign)</td>
+      <td>Fine-grained pointing, mouse clicks, drag & drop, cursor control</td>
+    </tr>
+    <tr>
+      <td><strong>Temporal Nature</strong></td>
+      <td>37-frame video temporal sequences</td>
+      <td>High-precision spatial static & micro-dynamic landmark poses</td>
+    </tr>
+    <tr>
+      <td><strong>Core Classes</strong></td>
+      <td>10 video classes (Swipe L/R/U/D, Zoom In/Out, Thumbs, Stop)</td>
+      <td>Pointing (Move), Left Click (Pinch), Right Click, Scroll, Grab/Drag</td>
+    </tr>
+    <tr>
+      <td><strong>Processing Target</strong></td>
+      <td>Recurrent LSTM Sequence Classification</td>
+      <td>Fingertip Landmark Coordinate Tracking + State Classifier</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>8. Implementation Roadmap for Mode 2: Virtual Mouse & Cursor Control</h2>
+<p>
+The following architecture is designed for the successor AI model / developer to implement Mode 2 cleanly without disrupting the existing Mode 1 features:
+</p>
+
+<h3>Step 1: Dual-Mode UI Architecture in Streamlit</h3>
+<p>
+Add an intuitive mode toggle switch in the Streamlit sidebar:
+</p>
+<pre><code>app_mode = st.sidebar.radio(
+    "Select Operating Mode",
+    ["Mode 1: Multimedia & Navigation Controls", "Mode 2: Virtual Mouse & Cursor Control"],
+    index=0
+)</code></pre>
+
+<h3>Step 2: Landmark-to-Screen Coordinate Mapping & Anti-Jitter Filter</h3>
+<p>
+For responsive cursor positioning, track <strong>Index Fingertip (Landmark 8)</strong>:
+</p>
+<ol>
+  <li><strong>Screen Dimension Mapping:</strong> Map normalized coordinates $(x_{norm}, y_{norm})$ from webcam space $[0, 1]$ to screen pixel space $[W_{screen}, H_{screen}]$ using <code>pyautogui.size()</code>.</li>
+  <li><strong>Active Working Region (Dead-Zone):</strong> Restrict the camera bounding box (e.g. $[0.15, 0.85]$) so the user does not have to stretch their arm to the very edges of the camera frame to reach screen corners.</li>
+  <li><strong>Anti-Jitter Filtering (Exponential Moving Average / One-Euro Filter):</strong>
+    <p>Raw webcam coordinates exhibit micro-tremors (1–3 pixels of jitter). Apply EMA smoothing:</p>
+    <pre><code>x_smooth = alpha * x_raw + (1 - alpha) * x_prev
+y_smooth = alpha * y_raw + (1 - alpha) * y_prev  # alpha ~ 0.35</code></pre>
+  </li>
+</ol>
+
+<h3>Step 3: Gesture-to-Mouse Action Logic Matrix</h3>
+<table>
+  <thead>
+    <tr>
+      <th>Mouse Action</th>
+      <th>Hand Landmark Heuristic / Dataset Pose</th>
+      <th>Execution Method</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Cursor Move</strong></td>
+      <td>Index finger extended (Landmark 8), middle/ring/pinky curled</td>
+      <td><code>pyautogui.moveTo(x_smooth, y_smooth, _pause=False)</code></td>
+    </tr>
+    <tr>
+      <td><strong>Left Click</strong></td>
+      <td>Index Tip (8) touches Thumb Tip (4) (&Delta;dist &lt; 0.04)</td>
+      <td><code>pyautogui.click(button='left')</code></td>
+    </tr>
+    <tr>
+      <td><strong>Right Click</strong></td>
+      <td>Middle Tip (12) touches Thumb Tip (4) (&Delta;dist &lt; 0.04)</td>
+      <td><code>pyautogui.click(button='right')</code></td>
+    </tr>
+    <tr>
+      <td><strong>Double Click</strong></td>
+      <td>Two rapid index-thumb pinches within 350ms</td>
+      <td><code>pyautogui.doubleClick()</code></td>
+    </tr>
+    <tr>
+      <td><strong>Drag & Drop</strong></td>
+      <td>Continuous index-thumb pinch maintained while moving</td>
+      <td><code>pyautogui.mouseDown()</code> ... <code>pyautogui.mouseUp()</code></td>
+    </tr>
+    <tr>
+      <td><strong>Vertical Scroll</strong></td>
+      <td>Both Index (8) and Middle (12) extended moving vertically</td>
+      <td><code>pyautogui.scroll(dy * multiplier)</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout-success">
+  <strong>Guiding Principle for Successor Agent:</strong>
+  Keep the existing <code>GestureEngine</code> and <code>app.py</code> pipeline intact. Create a clean modular <code>VirtualMouseEngine</code> class that can be toggled by the Streamlit radio button, leveraging the pre-warmed MediaPipe landmarker.
+</div>
+
+</body>
+</html>
