@@ -1,0 +1,22 @@
+{
+  "idx_to_label": {
+    "0": "Move Mouse",
+    "1": "Stop Mouse",
+    "2": "Left Click",
+    "3": "Right Click",
+    "4": "Scroll",
+    "5": "Volume Up",
+    "6": "Volume Down",
+    "7": "Screenshot"
+  },
+  "label_to_idx": {
+    "Move Mouse": 0,
+    "Stop Mouse": 1,
+    "Left Click": 2,
+    "Right Click": 3,
+    "Scroll": 4,
+    "Volume Up": 5,
+    "Volume Down": 6,
+    "Screenshot": 7
+  }
+}

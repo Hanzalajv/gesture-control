@@ -31,6 +31,13 @@ from streamlit_webrtc import (
     WebRtcMode,
 )
 
+from virtual_mouse import (
+    VirtualMouseEngine,
+    load_mouse_model,
+    normalize_landmarks,
+    MOUSE_GESTURE_META,
+)
+
 # ---------------------------------------------------------
 # PyAutoGUI Safety Settings
 # ---------------------------------------------------------
@@ -146,21 +153,25 @@ STATE_EMOJI = {
 # Global Pre-Warmed Engine Resources
 # Loaded ONCE in main thread so worker threads never block
 # ---------------------------------------------------------
-_GESTURE_MODEL    = None
-_MODEL_NAME       = None
-_LABEL_MAPPING    = None
-_HAND_LANDMARKER  = None
-_DETECTOR_LOCK    = threading.Lock()
-_LOG_LOCK         = threading.Lock()
+_GESTURE_MODEL       = None
+_MODEL_NAME          = None
+_LABEL_MAPPING       = None
+_HAND_LANDMARKER     = None
+_MOUSE_MODEL         = None
+_MOUSE_LABEL_MAPPING = None
+_DETECTOR_LOCK       = threading.Lock()
+_LOG_LOCK            = threading.Lock()
 
 
 def load_and_warm_resources():
     """
-    Load model and hand detector in the main thread and warm them up.
+    Load models and hand detector in the main thread and warm them up.
     Guarantees instant VideoProcessor creation and prevents WebRTC timeouts.
     """
     global _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
+    global _MOUSE_MODEL, _MOUSE_LABEL_MAPPING
 
+    # 1. Mode 1 Gesture Recognition Model (LSTM)
     if _GESTURE_MODEL is None:
         candidates = ["gesture_model_legacy.h5", "gesture_model.h5"]
         for p in candidates:
@@ -174,7 +185,7 @@ def load_and_warm_resources():
         if _GESTURE_MODEL is None:
             raise FileNotFoundError("Could not find a valid gesture model .h5 file.")
 
-        # Warm up Keras model
+        # Warm up Keras LSTM model
         dummy_seq = np.zeros((1, BUFFER_SIZE, NUM_COORDS), dtype=np.float32)
         _ = _GESTURE_MODEL.predict(dummy_seq, verbose=0)
 
@@ -184,6 +195,23 @@ def load_and_warm_resources():
         with open("label_mapping.json", "r") as f:
             _LABEL_MAPPING = json.load(f)["idx_to_label"]
 
+    # 2. Mode 2 Virtual Mouse Model (MLP)
+    if _MOUSE_MODEL is None:
+        mouse_weights = "mouse_model_weights.npz"
+        if not os.path.exists(mouse_weights):
+            raise FileNotFoundError(f"Missing Mode 2 weights file: {mouse_weights}")
+        _MOUSE_MODEL = load_mouse_model(mouse_weights, num_classes=8)
+        # Warm up Keras MLP model
+        dummy_mouse = np.zeros((1, 63), dtype=np.float32)
+        _ = _MOUSE_MODEL.predict(dummy_mouse, verbose=0)
+
+    if _MOUSE_LABEL_MAPPING is None:
+        if not os.path.exists("mouse_label_mapping.json"):
+            raise FileNotFoundError("Missing mouse_label_mapping.json")
+        with open("mouse_label_mapping.json", "r") as f:
+            _MOUSE_LABEL_MAPPING = json.load(f)["idx_to_label"]
+
+    # 3. MediaPipe 3D Hand Landmarker (Shared between Mode 1 and Mode 2)
     if _HAND_LANDMARKER is None:
         if not os.path.exists("hand_landmarker.task"):
             raise FileNotFoundError("Missing hand_landmarker.task")
@@ -865,10 +893,10 @@ class GestureEngine:
 
 
 # ---------------------------------------------------------
-# Streamlit-WebRTC Video Processor Wrapper
+# Streamlit-WebRTC Video Processor Wrappers
 # ---------------------------------------------------------
 class WebRtcGestureProcessor(VideoProcessorBase):
-    """Bridge between streamlit-webrtc and the GestureEngine."""
+    """Bridge between streamlit-webrtc and the GestureEngine (Mode 1)."""
 
     def __init__(self):
         # Extremely fast init: references already warmed-up resources (0 ms)
@@ -890,32 +918,29 @@ class WebRtcGestureProcessor(VideoProcessorBase):
         return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
 
-# ---------------------------------------------------------
-# Streamlit Application UI
-# ---------------------------------------------------------
-def main():
-    st.set_page_config(
-        page_title="Gesture Control System",
-        page_icon="✋",
-        layout="wide",
-        initial_sidebar_state="expanded",
-    )
+class WebRtcMouseProcessor(VideoProcessorBase):
+    """Bridge between streamlit-webrtc and the VirtualMouseEngine (Mode 2)."""
 
-    st.markdown(
-        """
-        <style>
-        .main-header { font-size: 2.2rem; font-weight: 700; color: #4CAF50; margin-bottom: 0px; }
-        .sub-header  { font-size: 1.05rem; color: #888888; margin-bottom: 20px; }
-        .metric-card { background-color: #1e1e24; padding: 15px; border-radius: 10px;
-                       border-left: 5px solid #4CAF50; margin-bottom: 12px; }
-        .gesture-name{ font-size: 1.4rem; font-weight: 600; color: #FFFFFF; }
-        .state-inactive { color: #888888; font-weight: 700; }
-        .state-listening{ color: #00C8FF; font-weight: 700; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    def __init__(self):
+        # Extremely fast init: references already warmed-up resources (0 ms)
+        self.engine = VirtualMouseEngine(
+            detector=_HAND_LANDMARKER,
+        )
 
+    def update_settings(self, **kwargs):
+        self.engine.update_settings(**kwargs)
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
+        img = cv2.flip(img, 1)  # Natural mirror
+        annotated = self.engine.process_bgr_frame(img, detector_lock=_DETECTOR_LOCK)
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
+
+
+# ---------------------------------------------------------
+# Mode 1: Multimedia & Navigation Controls Renderer
+# ---------------------------------------------------------
+def _render_mode_1(model_file: str):
     st.markdown('<p class="main-header">✋ Real-Time Gesture Control System</p>', unsafe_allow_html=True)
     st.markdown(
         '<p class="sub-header">Control your PC hands-free using MediaPipe + LSTM. '
@@ -923,49 +948,47 @@ def main():
         unsafe_allow_html=True,
     )
 
-    # 1. Pre-warm AI resources in main thread (shows nice spinner on first load)
-    with st.spinner("⚡ Initializing Gesture Recognition Engine & Models..."):
-        try:
-            _, model_file, _, _ = load_and_warm_resources()
-        except Exception as e:
-            st.error(f"❌ Initialization Error: {e}")
-            st.stop()
-
     # ------------------------------------------------------------------
-    # Sidebar: Settings & Controls
+    # Sidebar: Settings & Controls (Mode 1)
     # ------------------------------------------------------------------
     with st.sidebar:
-        st.header("⚙️ Settings & Controls")
+        st.header("⚙️ Mode 1 Settings & Controls")
 
         cam_mode = st.radio(
             "📹 Camera Source Mode",
             options=["WebRTC (In-Browser Feed)", "OpenCV (Direct Desktop Webcam)"],
             index=0,
+            key="m1_cam_mode",
             help="WebRTC runs inside your browser. If your browser blocks camera or ICE fails, switch to OpenCV Direct Desktop Webcam.",
         )
 
         actions_enabled = st.checkbox(
             "Enable PyAutoGUI Actions", value=True,
+            key="m1_actions_enabled",
             help="When checked, gestures trigger real keyboard and mouse shortcuts.",
         )
         draw_overlay = st.checkbox(
             "Show Hand Skeleton & HUD", value=True,
+            key="m1_draw_overlay",
             help="Render hand joints, connections, and status banner directly onto the video.",
         )
 
         st.subheader("🎯 Confidence & Cooldown")
         conf_threshold = st.slider(
             "Confidence Threshold", 0.50, 0.95, CONFIDENCE_THRESHOLD, 0.05,
+            key="m1_conf_threshold",
             help="Minimum model confidence required to execute an action.",
         )
         cooldown_sec = st.slider(
             "Action Cooldown (s)", 0.5, 3.0, ACTION_COOLDOWN, 0.25,
+            key="m1_cooldown_sec",
             help="Delay between consecutive triggered actions.",
         )
 
         st.subheader("🖐 Activation & Cancellation")
         palm_hold = st.slider(
             "Palm Hold Duration (s)", 0.3, 2.0, PALM_HOLD_SECONDS, 0.1,
+            key="m1_palm_hold",
             help="Seconds to hold an open palm to enter LISTENING state.",
         )
         st.caption("✨ **Continuous Listening:** Once activated with an open palm, the system stays listening continuously until you show **Thumbs Down 👎**.")
@@ -974,16 +997,19 @@ def main():
         vel_threshold = st.slider(
             "Min Motion Velocity", 0.001, 0.020, MIN_MOTION_VELOCITY, 0.001,
             format="%.3f",
+            key="m1_vel_threshold",
             help="Skip classification when hand is still to prevent false positives.",
         )
         swipe_ratio = st.slider(
             "Swipe Axis Dominance", 0.4, 0.9, SWIPE_AXIS_RATIO, 0.05,
+            key="m1_swipe_ratio",
             help="Ratio of movement along target axis required to confirm swipes.",
         )
 
         st.subheader("📈 Temporal Smoothing")
         smoothing_votes = st.slider(
             "Smoothing Windows", 1, 5, SMOOTHING_VOTES, 1,
+            key="m1_smoothing_votes",
             help="Consecutive agreeing windows required to confirm a gesture.",
         )
 
@@ -1006,7 +1032,6 @@ def main():
     # ------------------------------------------------------------------
     col_video, col_info = st.columns([1.6, 1.0], gap="medium")
 
-    # Package current settings dictionary
     current_settings = dict(
         confidence_threshold = conf_threshold,
         cooldown             = cooldown_sec,
@@ -1029,7 +1054,6 @@ def main():
                 f"{palm_hold:.1f}s to activate. Or press **Start Listening** to bypass."
             )
 
-            # Clean Google STUN configuration (minimal latency, no bloat)
             rtc_config = RTCConfiguration(
                 {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
             )
@@ -1046,14 +1070,13 @@ def main():
             if webrtc_ctx.video_processor:
                 webrtc_ctx.video_processor.update_settings(**current_settings)
 
-            # Manual control buttons
             if webrtc_ctx.video_processor:
                 col_btn1, col_btn2 = st.columns(2)
                 with col_btn1:
-                    if st.button("🎙️ Start Listening", use_container_width=True):
+                    if st.button("🎙️ Start Listening", key="m1_webrtc_listen", use_container_width=True):
                         webrtc_ctx.video_processor.manual_activate()
                 with col_btn2:
-                    if st.button("🛑 Stop Listening", use_container_width=True):
+                    if st.button("🛑 Stop Listening", key="m1_webrtc_stop", use_container_width=True):
                         webrtc_ctx.video_processor.manual_stop()
 
         with col_info:
@@ -1133,7 +1156,7 @@ def main():
             st.subheader("📹 OpenCV Direct Desktop Camera")
             st.caption("Bypasses WebRTC and browser permissions. Connects directly to your webcam.")
 
-            run_direct = st.checkbox("▶️ Start Direct Camera Stream", value=True)
+            run_direct = st.checkbox("▶️ Start Direct Camera Stream", value=True, key="m1_direct_run")
             frame_window = st.empty()
 
         with col_info:
@@ -1154,10 +1177,10 @@ def main():
             with col_video:
                 d_c1, d_c2 = st.columns(2)
                 with d_c1:
-                    if st.button("🎙️ Start Listening", key="direct_listen", use_container_width=True):
+                    if st.button("🎙️ Start Listening", key="m1_direct_listen", use_container_width=True):
                         engine.manual_activate()
                 with d_c2:
-                    if st.button("🛑 Stop Listening", key="direct_stop", use_container_width=True):
+                    if st.button("🛑 Stop Listening", key="m1_direct_stop", use_container_width=True):
                         engine.reset_to_inactive()
 
             cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
@@ -1170,7 +1193,7 @@ def main():
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-                stop_camera = st.button("⏹️ Stop Camera", key="stop_cam_btn")
+                stop_camera = st.button("⏹️ Stop Camera", key="m1_stop_cam_btn")
                 while cap.isOpened() and not stop_camera:
                     ret, frame = cap.read()
                     if not ret:
@@ -1246,13 +1269,438 @@ def main():
             1. **Activate:** Hold an **open palm 🖐️** (at least 3 fingers spread out) in front of the camera for **{palm_hold:.1f}s**.
                - Watch the **yellow progress bar** fill up in the top-left HUD.
                - Once filled, state switches to **🟡 LISTENING**.
-            2. **Perform Gesture:** You have **{listen_window:.0f}s** to do a gesture (e.g. Swipe Left/Right to change tabs, Thumb Up for Enter).
-               - Once confirmed, the system executes the action and resets automatically to **⚫ INACTIVE**.
-            3. **Cancel Early:** If you don't want to perform an action, show a **Thumbs Down 👎** for **{THUMB_DOWN_HOLD_SECONDS:.1f}s** to stop listening and return to INACTIVE.
+            2. **Perform Gesture:** The system remains continuously active in **🟡 LISTENING** across gestures. Perform any gesture (e.g. Swipe Left/Right to change tabs, Thumb Up for Enter).
+            3. **Stop Listening:** Show a **Thumbs Down 👎** for **{THUMB_DOWN_HOLD_SECONDS:.1f}s** to stop listening and return to **⚫ INACTIVE**.
             4. **Manual Activation:** Press the **Start Listening (Manual)** button to activate immediately without the palm gesture.
             5. **Camera Fallback:** If your browser has WebRTC issues or blocks camera permissions, use the **OpenCV (Direct Desktop Webcam)** mode in the sidebar!
             """
         )
+
+
+# ---------------------------------------------------------
+# Mode 2: Virtual Mouse & Cursor Control Renderer
+# ---------------------------------------------------------
+def _render_mode_2():
+    st.markdown('<p class="main-header">🖱️ Virtual Mouse & Cursor Control</p>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="sub-header">Control your PC cursor and desktop actions hands-free using scale-invariant MediaPipe landmark geometry. '
+        'Index finger up moves cursor; pinch index and thumb to click; two fingers up to scroll.</p>',
+        unsafe_allow_html=True,
+    )
+
+    # ------------------------------------------------------------------
+    # Sidebar: Settings & Controls (Mode 2)
+    # ------------------------------------------------------------------
+    with st.sidebar:
+        st.header("⚙️ Virtual Mouse Settings")
+
+        cam_mode = st.radio(
+            "📹 Camera Source Mode",
+            options=["WebRTC (In-Browser Feed)", "OpenCV (Direct Desktop Webcam)"],
+            index=0,
+            key="mouse_cam_mode",
+            help="WebRTC runs inside your browser. If your browser blocks camera, switch to OpenCV Direct Desktop Webcam.",
+        )
+
+        tracking_mode_label = st.radio(
+            "🖱️ Tracking Mode",
+            options=["Relative (Trackpad)", "Absolute (Screen Box)"],
+            index=0,
+            key="mouse_tracking_mode",
+            help="Relative (Trackpad) enables clutching: cursor stays put when stopped, moving hand back to center won't jump cursor. Absolute maps webcam frame box directly to screen edges.",
+        )
+        tracking_mode = "relative" if tracking_mode_label == "Relative (Trackpad)" else "absolute"
+
+        actions_enabled = st.checkbox(
+            "Enable OS Mouse & Keyboard Actions",
+            value=True,
+            key="mouse_actions_enabled",
+            help="When checked, hand gestures control the actual desktop cursor, click, scroll, and adjust volume.",
+        )
+
+        mirror_x = st.checkbox(
+            "Mirror X-Axis (Natural Movement)",
+            value=True,
+            key="mouse_mirror_x",
+            help="When checked, moving your hand right moves cursor right in natural mirrored camera view.",
+        )
+
+        st.subheader("🎯 Pointer & Geometry Controls")
+        if tracking_mode == "relative":
+            sensitivity = st.slider(
+                "Cursor Sensitivity", 0.8, 3.5, 1.8, 0.1,
+                key="mouse_sensitivity",
+                help="Higher sensitivity moves cursor farther across screen with smaller hand motions.",
+            )
+            use_acceleration = st.checkbox(
+                "Enable Pointer Acceleration",
+                value=True,
+                key="mouse_acceleration",
+                help="Accelerates cursor on rapid hand flicks while maintaining pixel-precision on slow movements.",
+            )
+            margin = 0.15
+        else:
+            sensitivity = 1.8
+            use_acceleration = True
+            margin = st.slider(
+                "Active Box Margin", 0.05, 0.30, 0.15, 0.05,
+                key="mouse_margin",
+                help="Boundary margin of the active cursor tracking box. Smaller margin gives a wider tracking area.",
+            )
+
+        alpha = st.slider(
+            "EMA Smoothing (alpha)", 0.10, 0.80, 0.35, 0.05,
+            key="mouse_alpha",
+            help="Lower alpha = smoother cursor with slight inertia; higher alpha = more direct, instantaneous tracking.",
+        )
+        pinch_threshold = st.slider(
+            "Pinch Sensitivity Threshold", 0.20, 0.40, 0.28, 0.02,
+            key="mouse_pinch_thresh",
+            help="Scale-invariant threshold for click trigger. Default 0.28. Lower requires a tighter pinch.",
+        )
+        scroll_speed = st.slider(
+            "Scroll Speed Multiplier", 500, 2500, 1200, 100,
+            key="mouse_scroll_speed",
+            help="Multiplier for continuous scrolling when two fingers (Index & Middle) are raised.",
+        )
+
+        st.divider()
+        st.subheader("📐 Engine Info")
+        st.caption("**Engine:** Scale-Invariant MediaPipe 3D Landmark Geometry")
+        st.caption("**Tracking:** Relative Trackpad with Clutching Support")
+        st.caption("**Metric:** Normalized by `palm_size = dist(wrist, middle_mcp)`")
+        st.caption("**Anti-Drift Lock:** Cursor locks automatically when pinch < 0.45")
+
+        st.divider()
+        st.subheader("📋 7-Gesture Reference Sheet")
+        cheat_sheet = [
+            ("🖱️ Move Mouse", "Index up only (pinch >= 0.45)", "Moves cursor smoothly"),
+            ("🛑 Stop Mouse", "Open palm (all 4 fingers up)", "Freezes cursor position"),
+            ("👆 Left Click", "Index-Thumb pinch (< 0.28)", "Left click (anti-drift locked)"),
+            ("✌️ Right Click", "Middle-Thumb pinch (< 0.28)", "Right click"),
+            ("📜 Scroll", "Index + Middle up (ring & pinky curled)", "Smooth continuous scroll"),
+            ("🔊 Volume Up", "Closed fist + thumb pointed up", "Increases volume"),
+            ("🔉 Volume Down", "Closed fist + thumb pointed down", "Decreases volume"),
+        ]
+        for g_title, g_pose, g_act in cheat_sheet:
+            st.markdown(f"**{g_title}**\n- *Pose:* {g_pose}\n- *Action:* `{g_act}`")
+
+    # ------------------------------------------------------------------
+    # Main Layout: 2 Columns
+    # ------------------------------------------------------------------
+    col_video, col_info = st.columns([1.6, 1.0], gap="medium")
+
+    current_settings = dict(
+        actions_enabled  = actions_enabled,
+        alpha            = alpha,
+        pinch_threshold  = pinch_threshold,
+        scroll_speed     = scroll_speed,
+        margin           = margin,
+        mirror_x         = mirror_x,
+        tracking_mode    = tracking_mode,
+        sensitivity      = sensitivity,
+        use_acceleration = use_acceleration,
+    )
+
+    # ------------------------------------------------------------------
+    # MODE A: WebRTC (In-Browser Feed)
+    # ------------------------------------------------------------------
+    if cam_mode == "WebRTC (In-Browser Feed)":
+        with col_video:
+            st.subheader("📹 Virtual Mouse Video Feed (WebRTC)")
+            st.caption("Click **START** below. Keep your hand inside the **active tracking zone** to move the cursor.")
+
+            rtc_config = RTCConfiguration(
+                {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+            )
+
+            webrtc_ctx = webrtc_streamer(
+                key="virtual-mouse-webrtc",
+                mode=WebRtcMode.SENDRECV,
+                rtc_configuration=rtc_config,
+                media_stream_constraints={"video": True, "audio": False},
+                video_processor_factory=WebRtcMouseProcessor,
+                async_processing=True,
+            )
+
+            if webrtc_ctx.video_processor:
+                webrtc_ctx.video_processor.update_settings(**current_settings)
+
+        with col_info:
+            st.subheader("📊 Virtual Mouse Telemetry")
+
+            state_ph   = st.empty()
+            gesture_ph = st.empty()
+            pinch_ph   = st.empty()
+            pos_ph     = st.empty()
+            action_ph  = st.empty()
+            history_ph = st.empty()
+
+            if webrtc_ctx.video_processor:
+                engine = webrtc_ctx.video_processor.engine
+                with engine.lock:
+                    cur_gesture    = engine.latest_gesture
+                    cur_state      = engine.cursor_state
+                    cur_action     = engine.latest_action
+                    cur_pos        = engine.current_screen_pos
+                    cur_pinch_l    = engine.latest_pinch_left
+                    cur_pinch_r    = engine.latest_pinch_right
+                    history        = list(engine.action_history)
+
+                # State badge
+                if cur_state == "MOVING":
+                    s_html = '<span class="cursor-moving">🟢 MOVING</span>'
+                    b_color = "#00FF64"
+                elif cur_state == "FROZEN":
+                    s_html = '<span class="cursor-frozen">🟠 FROZEN</span>'
+                    b_color = "#FFA500"
+                else:
+                    s_html = '<span class="cursor-idle">⚫ IDLE</span>'
+                    b_color = "#555555"
+
+                state_ph.markdown(
+                    f'<div class="metric-card" style="border-left-color:{b_color};">'
+                    f'<div style="color:#aaa;font-size:0.85rem">CURSOR STATE</div>'
+                    f'<div>{s_html}</div>'
+                    f'</div>', unsafe_allow_html=True,
+                )
+
+                meta = MOUSE_GESTURE_META.get(cur_gesture, {})
+                icon = meta.get("icon", "✋")
+                gesture_ph.markdown(
+                    f'<div class="metric-card">'
+                    f'<div style="color:#aaa;font-size:0.85rem">ACTIVE GESTURE</div>'
+                    f'<div class="gesture-name">{icon} {cur_gesture}</div>'
+                    f'</div>', unsafe_allow_html=True,
+                )
+
+                # Live pinch ratio readout with threshold indicators
+                p_color = "#00E676" if cur_pinch_l < pinch_threshold else (
+                    "#FFA726" if cur_pinch_l < 0.45 else "#90CAF9"
+                )
+                pinch_ph.markdown(
+                    f'<div class="metric-card" style="border-left-color:{p_color};">'
+                    f'<div style="color:#aaa;font-size:0.85rem">PINCH RATIO (INDEX-THUMB)</div>'
+                    f'<div style="font-size:1.3rem;font-weight:700;color:{p_color};">'
+                    f'{cur_pinch_l:.2f} '
+                    f'<span style="font-size:0.85rem;color:#888;">(Trigger &lt; {pinch_threshold:.2f} | Lock &lt; 0.45)</span>'
+                    f'</div></div>', unsafe_allow_html=True,
+                )
+
+                pos_ph.markdown(f"**Cursor Screen Position:** `X: {cur_pos[0]}, Y: {cur_pos[1]}`")
+
+                action_ph.markdown(
+                    f'<div class="metric-card" style="border-left-color:#2196F3;">'
+                    f'<div style="color:#aaa;font-size:0.85rem">LAST TRIGGERED ACTION</div>'
+                    f'<div class="gesture-name" style="color:#64B5F6">{cur_action}</div>'
+                    f'</div>', unsafe_allow_html=True,
+                )
+
+                if history:
+                    history_ph.markdown("### 🕒 Recent Events")
+                    lines = [f"- **{h['time']}**: `{h['gesture']}` → **{h['action']}**"
+                             for h in reversed(history[-5:])]
+                    history_ph.markdown("\n".join(lines))
+            else:
+                state_ph.info("Camera is offline. Click **START** to begin tracking.")
+                action_ph.markdown(
+                    """
+                    <div class="metric-card" style="border-left-color:#777;">
+                        <div style="color:#aaa;font-size:0.85rem">LAST TRIGGERED ACTION</div>
+                        <div class="gesture-name" style="color:#AAA;">Awaiting Stream</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+    # ------------------------------------------------------------------
+    # MODE B: OpenCV Direct Desktop Webcam (for Mode 2)
+    # ------------------------------------------------------------------
+    else:
+        with col_video:
+            st.subheader("📹 OpenCV Direct Desktop Camera")
+            st.caption("Bypasses browser WebRTC permissions. Connects directly to desktop webcam.")
+            run_direct = st.checkbox("▶️ Start Direct Camera Stream", value=True, key="mouse_direct_run")
+            frame_window = st.empty()
+
+        with col_info:
+            st.subheader("📊 Virtual Mouse Telemetry")
+            state_ph   = st.empty()
+            gesture_ph = st.empty()
+            pinch_ph   = st.empty()
+            pos_ph     = st.empty()
+            action_ph  = st.empty()
+            history_ph = st.empty()
+
+        if run_direct:
+            if "direct_mouse_engine" not in st.session_state:
+                st.session_state.direct_mouse_engine = VirtualMouseEngine(
+                    detector=_HAND_LANDMARKER,
+                    **current_settings
+                )
+
+            m_engine = st.session_state.direct_mouse_engine
+            m_engine.update_settings(**current_settings)
+
+            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(0)
+
+            if not cap.isOpened():
+                frame_window.error("❌ Could not open webcam index 0. Make sure no other application is using it.")
+            else:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+                stop_camera = st.button("⏹️ Stop Camera", key="stop_mouse_cam_btn")
+                while cap.isOpened() and not stop_camera:
+                    ret, frame = cap.read()
+                    if not ret:
+                        time.sleep(0.01)
+                        continue
+
+                    frame = cv2.flip(frame, 1)  # Natural mirror view
+                    annotated = m_engine.process_bgr_frame(frame, detector_lock=_DETECTOR_LOCK)
+                    frame_window.image(
+                        cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB),
+                        channels="RGB",
+                        use_column_width=True,
+                    )
+
+                    with m_engine.lock:
+                        cur_state   = m_engine.cursor_state
+                        cur_gesture = m_engine.latest_gesture
+                        cur_action  = m_engine.latest_action
+                        cur_pos     = m_engine.current_screen_pos
+                        cur_pinch_l = m_engine.latest_pinch_left
+                        history     = list(m_engine.action_history)
+
+                    if cur_state == "MOVING":
+                        s_html = '<span class="cursor-moving">🟢 MOVING</span>'
+                        b_color = "#00FF64"
+                    elif cur_state == "FROZEN":
+                        s_html = '<span class="cursor-frozen">🟠 FROZEN</span>'
+                        b_color = "#FFA500"
+                    else:
+                        s_html = '<span class="cursor-idle">⚫ IDLE</span>'
+                        b_color = "#555555"
+
+                    state_ph.markdown(
+                        f'<div class="metric-card" style="border-left-color:{b_color};">'
+                        f'<div style="color:#aaa;font-size:0.85rem">CURSOR STATE</div>'
+                        f'<div>{s_html}</div>'
+                        f'</div>', unsafe_allow_html=True,
+                    )
+                    meta = MOUSE_GESTURE_META.get(cur_gesture, {})
+                    icon = meta.get("icon", "✋")
+                    gesture_ph.markdown(
+                        f'<div class="metric-card">'
+                        f'<div style="color:#aaa;font-size:0.85rem">ACTIVE GESTURE</div>'
+                        f'<div class="gesture-name">{icon} {cur_gesture}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    p_color = "#00E676" if cur_pinch_l < pinch_threshold else (
+                        "#FFA726" if cur_pinch_l < 0.45 else "#90CAF9"
+                    )
+                    pinch_ph.markdown(
+                        f'<div class="metric-card" style="border-left-color:{p_color};">'
+                        f'<div style="color:#aaa;font-size:0.85rem">PINCH RATIO (INDEX-THUMB)</div>'
+                        f'<div style="font-size:1.3rem;font-weight:700;color:{p_color};">'
+                        f'{cur_pinch_l:.2f} '
+                        f'<span style="font-size:0.85rem;color:#888;">(Trigger &lt; {pinch_threshold:.2f} | Lock &lt; 0.45)</span>'
+                        f'</div></div>', unsafe_allow_html=True,
+                    )
+                    pos_ph.markdown(f"**Cursor Screen Position:** `X: {cur_pos[0]}, Y: {cur_pos[1]}`")
+                    action_ph.markdown(
+                        f'<div class="metric-card" style="border-left-color:#2196F3;">'
+                        f'<div style="color:#aaa;font-size:0.85rem">ACTION</div>'
+                        f'<div class="gesture-name" style="color:#64B5F6">{cur_action}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    if history:
+                        history_ph.markdown("### 🕒 Recent Events")
+                        lines = [f"- **{h['time']}**: `{h['gesture']}` → **{h['action']}**"
+                                 for h in reversed(history[-5:])]
+                        history_ph.markdown("\n".join(lines))
+
+                    time.sleep(0.01)
+
+                cap.release()
+        else:
+            frame_window.info("Check **Start Direct Camera Stream** to launch the local webcam.")
+
+    st.divider()
+    with st.expander("💡 Virtual Mouse Quick Guide", expanded=False):
+        st.markdown(
+            """
+            ### Scale-Invariant Geometric Mouse Guide:
+            1. **Move Cursor (🖱️ Move Mouse):** Extend your **Index finger only**.
+               - *Relative Trackpad (Clutching) Mode (Default):* Move your index finger naturally. When you pause or switch gestures, the cursor stays parked on screen. You can comfortably re-center your hand without cursor jumping!
+               - *Pointer Acceleration:* Fast flicks move across screens quickly; slow movements provide sub-pixel precision.
+               - *Absolute Mode:* Maps the webcam active box directly to the screen edges.
+            2. **Freeze Cursor (🛑 Stop Mouse):** Present an **Open Palm** (all 4 fingers extended). Freezes the cursor immediately and resets motion momentum.
+            3. **Left Click (👆 Left Click):** Pinch your **Index fingertip and Thumb**.
+               - *Anti-Drift Lock:* When the pinch begins (ratio &lt; 0.45), the cursor locks in place so it won't drift off small buttons.
+               - *Click Trigger:* Full pinch (&lt; 0.28) executes a single left-click. Release to click again.
+            4. **Right Click (✌️ Right Click):** Pinch your **Middle fingertip and Thumb** (&lt; 0.28).
+            5. **Scroll (📜 Scroll):** Raise both **Index and Middle fingers** (Ring & Pinky curled) and move your hand vertically to scroll web pages and documents smoothly.
+            6. **Volume Control (🔊/🔉 Volume Up/Down):** Form a **closed fist** and extend your thumb upwards for Volume Up, or downwards for Volume Down.
+            """
+        )
+
+
+# ---------------------------------------------------------
+# Streamlit Application Main Entry Point
+# ---------------------------------------------------------
+def main():
+    st.set_page_config(
+        page_title="Gesture & Virtual Mouse Control System",
+        page_icon="✋",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+
+    st.markdown(
+        """
+        <style>
+        .main-header { font-size: 2.2rem; font-weight: 700; color: #4CAF50; margin-bottom: 0px; }
+        .sub-header  { font-size: 1.05rem; color: #888888; margin-bottom: 20px; }
+        .metric-card { background-color: #1e1e24; padding: 15px; border-radius: 10px;
+                       border-left: 5px solid #4CAF50; margin-bottom: 12px; }
+        .gesture-name{ font-size: 1.4rem; font-weight: 600; color: #FFFFFF; }
+        .state-inactive { color: #888888; font-weight: 700; }
+        .state-listening{ color: #00C8FF; font-weight: 700; }
+        .cursor-moving  { color: #00FF64; font-weight: 700; }
+        .cursor-frozen  { color: #FFA500; font-weight: 700; }
+        .cursor-idle    { color: #888888; font-weight: 700; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # 1. Pre-warm ALL AI resources in main thread (Mode 1 LSTM + Mode 2 MLP + MediaPipe)
+    with st.spinner("⚡ Initializing Gesture Recognition & Virtual Mouse Engines..."):
+        try:
+            _, model_file, _, _ = load_and_warm_resources()
+        except Exception as e:
+            st.error(f"❌ Initialization Error: {e}")
+            st.stop()
+
+    # 2. Top-Level Mode Switcher in Sidebar
+    st.sidebar.markdown("## 🎮 Operating Mode")
+    app_mode = st.sidebar.radio(
+        "Select System Mode",
+        options=["Mode 1: Multimedia Navigation", "Mode 2: Virtual Mouse & Cursor Control"],
+        index=0,
+        help="Switch between discrete multimedia gestures (swiping, zooming, hotkeys) and continuous virtual mouse control (pointing, clicks, scrolling).",
+    )
+    st.sidebar.divider()
+
+    # 3. Route to active mode renderer
+    if app_mode == "Mode 1: Multimedia Navigation":
+        _render_mode_1(model_file)
+    else:
+        _render_mode_2()
 
 
 if __name__ == "__main__":
