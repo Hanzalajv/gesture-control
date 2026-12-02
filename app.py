@@ -31,18 +31,28 @@ from streamlit_webrtc import (
     WebRtcMode,
 )
 
-from virtual_mouse import (
-    VirtualMouseEngine,
+from cursor_engine import (
+    CursorEngine,
+    NumPyMLPClassifier,
     load_mouse_model,
-    normalize_landmarks,
     MOUSE_GESTURE_META,
+    SENSITIVITY_PROFILES,
 )
+from mouse_landmark_utils import normalize_landmarks
 
 # ---------------------------------------------------------
-# PyAutoGUI Safety Settings
+# PyAutoGUI Safety Settings (Zero-Delay, Headless Safe)
 # ---------------------------------------------------------
-pyautogui.FAILSAFE = True
-pyautogui.PAUSE    = 0.05
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    pyautogui.PAUSE = 0.0
+    if hasattr(pyautogui, "MINIMUM_DURATION"):
+        pyautogui.MINIMUM_DURATION = 0.0
+    if hasattr(pyautogui, "MINIMUM_SLEEP"):
+        pyautogui.MINIMUM_SLEEP = 0.0
+except Exception:
+    pass
 
 # ---------------------------------------------------------
 # Tunable Thresholds & Constants
@@ -150,6 +160,24 @@ STATE_EMOJI = {
 }
 
 # ---------------------------------------------------------
+# Monotonic Timestamp Generator for MediaPipe RunningMode.VIDEO
+# ---------------------------------------------------------
+_LAST_DETECTOR_TS = 0
+_TS_LOCK = threading.Lock()
+
+
+def get_monotonic_timestamp_ms() -> int:
+    """Return strictly monotonically increasing millisecond timestamp for MediaPipe RunningMode.VIDEO."""
+    global _LAST_DETECTOR_TS
+    with _TS_LOCK:
+        ts = int(time.perf_counter() * 1000)
+        if ts <= _LAST_DETECTOR_TS:
+            ts = _LAST_DETECTOR_TS + 1
+        _LAST_DETECTOR_TS = ts
+        return ts
+
+
+# ---------------------------------------------------------
 # Global Pre-Warmed Engine Resources
 # Loaded ONCE in main thread so worker threads never block
 # ---------------------------------------------------------
@@ -197,19 +225,27 @@ def load_and_warm_resources():
 
     # 2. Mode 2 Virtual Mouse Model (MLP)
     if _MOUSE_MODEL is None:
-        mouse_weights = "mouse_model_weights.npz"
+        mouse_weights = (
+            "mouse_model_custom_weights.npz"
+            if os.path.exists("mouse_model_custom_weights.npz")
+            else "mouse_model_weights.npz"
+        )
+        mapping_file = (
+            "mouse_label_mapping_custom.json"
+            if os.path.exists("mouse_label_mapping_custom.json")
+            else "mouse_label_mapping.json"
+        )
         if not os.path.exists(mouse_weights):
             raise FileNotFoundError(f"Missing Mode 2 weights file: {mouse_weights}")
-        _MOUSE_MODEL = load_mouse_model(mouse_weights, num_classes=8)
-        # Warm up Keras MLP model
-        dummy_mouse = np.zeros((1, 63), dtype=np.float32)
-        _ = _MOUSE_MODEL.predict(dummy_mouse, verbose=0)
+        _MOUSE_MODEL = load_mouse_model(weights_path=mouse_weights, mapping_path=mapping_file)
+        if hasattr(_MOUSE_MODEL, "warmup"):
+            _MOUSE_MODEL.warmup()
+        else:
+            dummy_mouse = np.zeros(63, dtype=np.float32)
+            _ = _MOUSE_MODEL.predict(dummy_mouse)
 
     if _MOUSE_LABEL_MAPPING is None:
-        if not os.path.exists("mouse_label_mapping.json"):
-            raise FileNotFoundError("Missing mouse_label_mapping.json")
-        with open("mouse_label_mapping.json", "r") as f:
-            _MOUSE_LABEL_MAPPING = json.load(f)["idx_to_label"]
+        _MOUSE_LABEL_MAPPING = _MOUSE_MODEL.idx_to_label
 
     # 3. MediaPipe 3D Hand Landmarker (Shared between Mode 1 and Mode 2)
     if _HAND_LANDMARKER is None:
@@ -219,14 +255,14 @@ def load_and_warm_resources():
         opts = vision.HandLandmarkerOptions(
             base_options=base,
             num_hands=1,
-            running_mode=vision.RunningMode.IMAGE,
+            running_mode=vision.RunningMode.VIDEO,
         )
         _HAND_LANDMARKER = vision.HandLandmarker.create_from_options(opts)
 
-        # Warm up MediaPipe detector
+        # Warm up MediaPipe detector with monotonic timestamp
         dummy_bgr = np.zeros((480, 640, 3), dtype=np.uint8)
         dummy_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy_bgr)
-        _ = _HAND_LANDMARKER.detect(dummy_mp)
+        _ = _HAND_LANDMARKER.detect_for_video(dummy_mp, get_monotonic_timestamp_ms())
 
     return _GESTURE_MODEL, _MODEL_NAME, _LABEL_MAPPING, _HAND_LANDMARKER
 
@@ -554,7 +590,10 @@ class GestureEngine:
         detection_result = None
         try:
             with _DETECTOR_LOCK:
-                detection_result = self.detector.detect(mp_image)
+                if hasattr(self.detector, "detect_for_video"):
+                    detection_result = self.detector.detect_for_video(mp_image, get_monotonic_timestamp_ms())
+                else:
+                    detection_result = self.detector.detect(mp_image)
         except Exception:
             detection_result = None
 
@@ -919,11 +958,12 @@ class WebRtcGestureProcessor(VideoProcessorBase):
 
 
 class WebRtcMouseProcessor(VideoProcessorBase):
-    """Bridge between streamlit-webrtc and the VirtualMouseEngine (Mode 2)."""
+    """Bridge between streamlit-webrtc and the CursorEngine (Mode 2)."""
 
     def __init__(self):
         # Extremely fast init: references already warmed-up resources (0 ms)
-        self.engine = VirtualMouseEngine(
+        self.engine = CursorEngine(
+            model=_MOUSE_MODEL,
             detector=_HAND_LANDMARKER,
         )
 
@@ -1280,11 +1320,67 @@ def _render_mode_1(model_file: str):
 # ---------------------------------------------------------
 # Mode 2: Virtual Mouse & Cursor Control Renderer
 # ---------------------------------------------------------
+CLASS_NAMES_7 = [
+    "Move Mouse",
+    "Stop Mouse",
+    "Left Click",
+    "Right Click",
+    "Scroll",
+    "Volume Up",
+    "Volume Down",
+]
+
+
+def _format_softmax_bar_html(probabilities, active_gesture, class_names=CLASS_NAMES_7) -> str:
+    lines = [
+        '<div class="metric-card" style="border-left-color:#AB47BC;padding:12px;">',
+        '<div style="color:#aaa;font-size:0.85rem;font-weight:600;margin-bottom:8px;">🧠 7-CLASS MLP SOFTMAX CONFIDENCE</div>',
+    ]
+    for idx, cname in enumerate(class_names):
+        prob = float(probabilities[idx]) if (probabilities is not None and idx < len(probabilities)) else 0.0
+        pct = int(prob * 100)
+        is_active = (cname == active_gesture)
+        bar_color = "#AB47BC" if is_active else "#555555"
+        text_color = "#FFFFFF" if is_active else "#AAAAAA"
+        fw = "700" if is_active else "400"
+        arrow = "👉 " if is_active else ""
+        lines.append(
+            f'<div style="margin-bottom:5px;">'
+            f'<div style="display:flex;justify-content:space-between;font-size:0.8rem;color:{text_color};font-weight:{fw};">'
+            f'<span>{arrow}{cname}</span><span>{pct}%</span></div>'
+            f'<div style="background-color:#2a2a2e;border-radius:3px;height:5px;width:100%;overflow:hidden;">'
+            f'<div style="background-color:{bar_color};width:{pct}%;height:100%;border-radius:3px;"></div></div>'
+            f'</div>'
+        )
+    lines.append('</div>')
+    return "".join(lines)
+
+
+def _format_cursor_state_badge(cur_state: str):
+    if cur_state == "MOVING":
+        return '<span class="cursor-moving">🟢 MOVING</span>', "#00FF64"
+    if cur_state == "DRAGGING":
+        return '<span style="color:#00E5FF;font-weight:700;">🔵 DRAGGING</span>', "#00E5FF"
+    if cur_state == "FROZEN":
+        return '<span class="cursor-frozen">🟠 FROZEN</span>', "#FFA500"
+    if cur_state == "PAUSED (NO HAND)":
+        return '<span class="cursor-idle">⏸️ PAUSED (NO HAND)</span>', "#777777"
+    return '<span class="cursor-idle">⚫ IDLE</span>', "#555555"
+
+
+def _on_sensitivity_profile_change():
+    prof_name = st.session_state.get("mouse_sensitivity_profile", "Balanced")
+    preset = SENSITIVITY_PROFILES.get(prof_name, SENSITIVITY_PROFILES["Balanced"])
+    st.session_state.mouse_sensitivity = preset["sensitivity"]
+    st.session_state.mouse_deadzone_px = preset["deadzone_px"]
+
+
 def _render_mode_2():
     st.markdown('<p class="main-header">🖱️ Virtual Mouse & Cursor Control</p>', unsafe_allow_html=True)
     st.markdown(
-        '<p class="sub-header">Control your PC cursor and desktop actions hands-free using scale-invariant MediaPipe landmark geometry. '
-        'Index finger up moves cursor; pinch index and thumb to click; two fingers up to scroll.</p>',
+        '<p class="sub-header">Control your PC cursor hands-free using real-time ML inference '
+        '(custom 4-layer MLP, 19,527 parameters) + scale-invariant kinematic actuation. '
+        'Index finger up moves cursor; pinch to click; scroll, stop, and volume controls.</p>',
         unsafe_allow_html=True,
     )
 
@@ -1293,6 +1389,17 @@ def _render_mode_2():
     # ------------------------------------------------------------------
     with st.sidebar:
         st.header("⚙️ Virtual Mouse Settings")
+
+        st.markdown(
+            """
+            <div style="background-color:#1e1e24;padding:10px 12px;border-radius:8px;border-left:4px solid #AB47BC;margin-bottom:12px;">
+                <div style="font-size:0.8rem;color:#AAA;">INFERENCE ENGINE</div>
+                <div style="font-weight:700;color:#CE93D8;">⚡ Pure NumPy 4-Layer MLP</div>
+                <div style="font-size:0.75rem;color:#888;">19,527 learned params &bull; &lt; 0.1 ms latency</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
         cam_mode = st.radio(
             "📹 Camera Source Mode",
@@ -1312,10 +1419,10 @@ def _render_mode_2():
         tracking_mode = "relative" if tracking_mode_label == "Relative (Trackpad)" else "absolute"
 
         actions_enabled = st.checkbox(
-            "Enable OS Mouse & Keyboard Actions",
+            "Enable OS Mouse & Keyboard Actions (Hotkey: F8)",
             value=True,
             key="mouse_actions_enabled",
-            help="When checked, hand gestures control the actual desktop cursor, click, scroll, and adjust volume.",
+            help="When checked, hand gestures control the actual desktop cursor, click, drag, scroll, and adjust volume. Press F8 anytime to quick-mute/unmute.",
         )
 
         mirror_x = st.checkbox(
@@ -1325,10 +1432,33 @@ def _render_mode_2():
             help="When checked, moving your hand right moves cursor right in natural mirrored camera view.",
         )
 
-        st.subheader("🎯 Pointer & Geometry Controls")
+        enable_drag = st.checkbox(
+            "Enable Pinch-and-Hold Drag (0.85s hold)",
+            value=False,
+            key="mouse_enable_drag",
+            help="Off by default for instant left-clicks without accidental text selection. Enable to drag windows or highlight text by holding a pinch for >0.85s.",
+        )
+
+        st.subheader("🎯 Pointer & Filter Controls")
+        if "mouse_sensitivity" not in st.session_state:
+            st.session_state.mouse_sensitivity = SENSITIVITY_PROFILES["Balanced"]["sensitivity"]
+        if "mouse_deadzone_px" not in st.session_state:
+            st.session_state.mouse_deadzone_px = SENSITIVITY_PROFILES["Balanced"]["deadzone_px"]
+
+        st.radio(
+            "⚡ Sensitivity Profile",
+            options=["Precision", "Balanced", "Fast"],
+            index=1,
+            horizontal=True,
+            key="mouse_sensitivity_profile",
+            on_change=_on_sensitivity_profile_change,
+            help="One-click presets (Precision: 1.15/2.2px, Balanced: 1.80/1.5px, Fast: 2.65/1.0px). You can still manually fine-tune sliders below.",
+        )
+
         if tracking_mode == "relative":
             sensitivity = st.slider(
-                "Cursor Sensitivity", 0.8, 3.5, 1.8, 0.1,
+                "Cursor Sensitivity",
+                min_value=0.8, max_value=3.5, step=0.05,
                 key="mouse_sensitivity",
                 help="Higher sensitivity moves cursor farther across screen with smaller hand motions.",
             )
@@ -1340,7 +1470,7 @@ def _render_mode_2():
             )
             margin = 0.15
         else:
-            sensitivity = 1.8
+            sensitivity = st.session_state.mouse_sensitivity
             use_acceleration = True
             margin = st.slider(
                 "Active Box Margin", 0.05, 0.30, 0.15, 0.05,
@@ -1352,6 +1482,17 @@ def _render_mode_2():
             "EMA Smoothing (alpha)", 0.10, 0.80, 0.35, 0.05,
             key="mouse_alpha",
             help="Lower alpha = smoother cursor with slight inertia; higher alpha = more direct, instantaneous tracking.",
+        )
+        conf_thresh = st.slider(
+            "Confidence Threshold", 0.50, 0.90, 0.72, 0.02,
+            key="mouse_conf_thresh",
+            help="Minimum smoothed Softmax probability required to trigger or maintain a discrete gesture action.",
+        )
+        deadzone_px = st.slider(
+            "Motion Deadzone (pixels)",
+            min_value=0.5, max_value=5.0, step=0.1,
+            key="mouse_deadzone_px",
+            help="Suppresses micro-jitter when finger is held still (movements below this threshold are ignored).",
         )
         pinch_threshold = st.slider(
             "Pinch Sensitivity Threshold", 0.20, 0.40, 0.28, 0.02,
@@ -1366,19 +1507,19 @@ def _render_mode_2():
 
         st.divider()
         st.subheader("📐 Engine Info")
-        st.caption("**Engine:** Scale-Invariant MediaPipe 3D Landmark Geometry")
+        st.caption("**Inference Engine:** 4-Layer MLP (19,527 Learned Weights)")
         st.caption("**Tracking:** Relative Trackpad with Clutching Support")
         st.caption("**Metric:** Normalized by `palm_size = dist(wrist, middle_mcp)`")
-        st.caption("**Anti-Drift Lock:** Cursor locks automatically when pinch < 0.45")
+        st.caption("**Anti-Drift Lock:** Cursor locks automatically during click actuation")
 
         st.divider()
         st.subheader("📋 7-Gesture Reference Sheet")
         cheat_sheet = [
-            ("🖱️ Move Mouse", "Index up only (pinch >= 0.45)", "Moves cursor smoothly"),
+            ("🖱️ Move Mouse", "Index up only (all other fingers curled)", "Moves cursor smoothly"),
             ("🛑 Stop Mouse", "Open palm (all 4 fingers up)", "Freezes cursor position"),
-            ("👆 Left Click", "Index-Thumb pinch (< 0.28)", "Left click (anti-drift locked)"),
-            ("✌️ Right Click", "Middle-Thumb pinch (< 0.28)", "Right click"),
-            ("📜 Scroll", "Index + Middle up (ring & pinky curled)", "Smooth continuous scroll"),
+            ("👆 Left Click", "Index-Thumb pinch firmly together", "Left click (anti-drift locked)"),
+            ("✌️ Right Click", "Middle-Thumb pinch firmly together", "Right click"),
+            ("📜 Scroll", "Index + Middle up together", "Smooth continuous scroll"),
             ("🔊 Volume Up", "Closed fist + thumb pointed up", "Increases volume"),
             ("🔉 Volume Down", "Closed fist + thumb pointed down", "Decreases volume"),
         ]
@@ -1390,17 +1531,25 @@ def _render_mode_2():
     # ------------------------------------------------------------------
     col_video, col_info = st.columns([1.6, 1.0], gap="medium")
 
+    prev_ui_actions = st.session_state.get("_last_ui_actions_enabled", actions_enabled)
+    actions_checkbox_changed = (actions_enabled != prev_ui_actions)
+    st.session_state._last_ui_actions_enabled = actions_enabled
+
     current_settings = dict(
-        actions_enabled  = actions_enabled,
-        alpha            = alpha,
-        pinch_threshold  = pinch_threshold,
-        scroll_speed     = scroll_speed,
-        margin           = margin,
-        mirror_x         = mirror_x,
-        tracking_mode    = tracking_mode,
-        sensitivity      = sensitivity,
-        use_acceleration = use_acceleration,
+        alpha                = alpha,
+        pinch_threshold      = pinch_threshold,
+        scroll_speed         = scroll_speed,
+        margin               = margin,
+        mirror_x             = mirror_x,
+        enable_drag          = enable_drag,
+        tracking_mode        = tracking_mode,
+        sensitivity          = sensitivity,
+        use_acceleration     = use_acceleration,
+        confidence_threshold = conf_thresh,
+        deadzone_px          = deadzone_px,
     )
+    if actions_checkbox_changed:
+        current_settings["actions_enabled"] = actions_enabled
 
     # ------------------------------------------------------------------
     # MODE A: WebRTC (In-Browser Feed)
@@ -1408,17 +1557,20 @@ def _render_mode_2():
     if cam_mode == "WebRTC (In-Browser Feed)":
         with col_video:
             st.subheader("📹 Virtual Mouse Video Feed (WebRTC)")
-            st.caption("Click **START** below. Keep your hand inside the **active tracking zone** to move the cursor.")
+            st.caption("Click **START** below. Press **F8** anytime as a quick mute kill-switch.")
 
             rtc_config = RTCConfiguration(
                 {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
             )
 
             webrtc_ctx = webrtc_streamer(
-                key="virtual-mouse-webrtc",
+                key="cursor-engine-webrtc",
                 mode=WebRtcMode.SENDRECV,
                 rtc_configuration=rtc_config,
-                media_stream_constraints={"video": True, "audio": False},
+                media_stream_constraints={
+                    "video": {"width": {"ideal": 480}, "height": {"ideal": 360}, "frameRate": {"ideal": 30}},
+                    "audio": False,
+                },
                 video_processor_factory=WebRtcMouseProcessor,
                 async_processing=True,
             )
@@ -1430,6 +1582,8 @@ def _render_mode_2():
             st.subheader("📊 Virtual Mouse Telemetry")
 
             state_ph   = st.empty()
+            ml_ph      = st.empty()
+            probs_ph   = st.empty()
             gesture_ph = st.empty()
             pinch_ph   = st.empty()
             pos_ph     = st.empty()
@@ -1445,18 +1599,13 @@ def _render_mode_2():
                     cur_pos        = engine.current_screen_pos
                     cur_pinch_l    = engine.latest_pinch_left
                     cur_pinch_r    = engine.latest_pinch_right
+                    cur_ml_g       = getattr(engine, "latest_ml_gesture", "None")
+                    cur_ml_c       = getattr(engine, "latest_ml_confidence", 0.0)
+                    cur_probs      = getattr(engine, "latest_probabilities", None)
                     history        = list(engine.action_history)
 
                 # State badge
-                if cur_state == "MOVING":
-                    s_html = '<span class="cursor-moving">🟢 MOVING</span>'
-                    b_color = "#00FF64"
-                elif cur_state == "FROZEN":
-                    s_html = '<span class="cursor-frozen">🟠 FROZEN</span>'
-                    b_color = "#FFA500"
-                else:
-                    s_html = '<span class="cursor-idle">⚫ IDLE</span>'
-                    b_color = "#555555"
+                s_html, b_color = _format_cursor_state_badge(cur_state)
 
                 state_ph.markdown(
                     f'<div class="metric-card" style="border-left-color:{b_color};">'
@@ -1464,6 +1613,18 @@ def _render_mode_2():
                     f'<div>{s_html}</div>'
                     f'</div>', unsafe_allow_html=True,
                 )
+
+                if cur_ml_g and cur_ml_g != "None":
+                    ml_ph.markdown(
+                        f'<div class="metric-card" style="border-left-color:#AB47BC;">'
+                        f'<div style="color:#aaa;font-size:0.85rem">CUSTOM ML MODEL PREDICTION</div>'
+                        f'<div style="font-size:1.2rem;font-weight:700;color:#CE93D8;">🤖 {cur_ml_g} '
+                        f'<span style="font-size:0.85rem;color:#888;">({cur_ml_c*100:.1f}%)</span></div>'
+                        f'</div>', unsafe_allow_html=True,
+                    )
+
+                if cur_probs is not None:
+                    probs_ph.markdown(_format_softmax_bar_html(cur_probs, cur_gesture), unsafe_allow_html=True)
 
                 meta = MOUSE_GESTURE_META.get(cur_gesture, {})
                 icon = meta.get("icon", "✋")
@@ -1526,6 +1687,8 @@ def _render_mode_2():
         with col_info:
             st.subheader("📊 Virtual Mouse Telemetry")
             state_ph   = st.empty()
+            ml_ph      = st.empty()
+            probs_ph   = st.empty()
             gesture_ph = st.empty()
             pinch_ph   = st.empty()
             pos_ph     = st.empty()
@@ -1534,8 +1697,10 @@ def _render_mode_2():
 
         if run_direct:
             if "direct_mouse_engine" not in st.session_state:
-                st.session_state.direct_mouse_engine = VirtualMouseEngine(
+                st.session_state.direct_mouse_engine = CursorEngine(
+                    model=_MOUSE_MODEL,
                     detector=_HAND_LANDMARKER,
+                    actions_enabled=actions_enabled,
                     **current_settings
                 )
 
@@ -1573,17 +1738,12 @@ def _render_mode_2():
                         cur_action  = m_engine.latest_action
                         cur_pos     = m_engine.current_screen_pos
                         cur_pinch_l = m_engine.latest_pinch_left
+                        cur_ml_g    = getattr(m_engine, "latest_ml_gesture", "None")
+                        cur_ml_c    = getattr(m_engine, "latest_ml_confidence", 0.0)
+                        cur_probs   = getattr(m_engine, "latest_probabilities", None)
                         history     = list(m_engine.action_history)
 
-                    if cur_state == "MOVING":
-                        s_html = '<span class="cursor-moving">🟢 MOVING</span>'
-                        b_color = "#00FF64"
-                    elif cur_state == "FROZEN":
-                        s_html = '<span class="cursor-frozen">🟠 FROZEN</span>'
-                        b_color = "#FFA500"
-                    else:
-                        s_html = '<span class="cursor-idle">⚫ IDLE</span>'
-                        b_color = "#555555"
+                    s_html, b_color = _format_cursor_state_badge(cur_state)
 
                     state_ph.markdown(
                         f'<div class="metric-card" style="border-left-color:{b_color};">'
@@ -1591,6 +1751,19 @@ def _render_mode_2():
                         f'<div>{s_html}</div>'
                         f'</div>', unsafe_allow_html=True,
                     )
+
+                    if cur_ml_g and cur_ml_g != "None":
+                        ml_ph.markdown(
+                            f'<div class="metric-card" style="border-left-color:#AB47BC;">'
+                            f'<div style="color:#aaa;font-size:0.85rem">CUSTOM ML MODEL PREDICTION</div>'
+                            f'<div style="font-size:1.2rem;font-weight:700;color:#CE93D8;">🤖 {cur_ml_g} '
+                            f'<span style="font-size:0.85rem;color:#888;">({cur_ml_c*100:.1f}%)</span></div>'
+                            f'</div>', unsafe_allow_html=True,
+                        )
+
+                    if cur_probs is not None:
+                        probs_ph.markdown(_format_softmax_bar_html(cur_probs, cur_gesture), unsafe_allow_html=True)
+
                     meta = MOUSE_GESTURE_META.get(cur_gesture, {})
                     icon = meta.get("icon", "✋")
                     gesture_ph.markdown(
@@ -1633,18 +1806,19 @@ def _render_mode_2():
     with st.expander("💡 Virtual Mouse Quick Guide", expanded=False):
         st.markdown(
             """
-            ### Scale-Invariant Geometric Mouse Guide:
-            1. **Move Cursor (🖱️ Move Mouse):** Extend your **Index finger only**.
-               - *Relative Trackpad (Clutching) Mode (Default):* Move your index finger naturally. When you pause or switch gestures, the cursor stays parked on screen. You can comfortably re-center your hand without cursor jumping!
-               - *Pointer Acceleration:* Fast flicks move across screens quickly; slow movements provide sub-pixel precision.
-               - *Absolute Mode:* Maps the webcam active box directly to the screen edges.
-            2. **Freeze Cursor (🛑 Stop Mouse):** Present an **Open Palm** (all 4 fingers extended). Freezes the cursor immediately and resets motion momentum.
-            3. **Left Click (👆 Left Click):** Pinch your **Index fingertip and Thumb**.
-               - *Anti-Drift Lock:* When the pinch begins (ratio &lt; 0.45), the cursor locks in place so it won't drift off small buttons.
-               - *Click Trigger:* Full pinch (&lt; 0.28) executes a single left-click. Release to click again.
-            4. **Right Click (✌️ Right Click):** Pinch your **Middle fingertip and Thumb** (&lt; 0.28).
-            5. **Scroll (📜 Scroll):** Raise both **Index and Middle fingers** (Ring & Pinky curled) and move your hand vertically to scroll web pages and documents smoothly.
-            6. **Volume Control (🔊/🔉 Volume Up/Down):** Form a **closed fist** and extend your thumb upwards for Volume Up, or downwards for Volume Down.
+            ### Pure-ML Virtual Mouse Guide:
+            1. **Move Cursor (🖱️ Move Mouse):** Extend your **Index finger only** (tracked from stable palm center `hand[9]`).
+               - *Relative Trackpad (Clutching) Mode (Default):* Re-center your hand during Stop Mouse without cursor jumping.
+               - *Sensitivity Profiles:* Choose **Precision** (`1.15`, `2.2px`), **Balanced** (`1.80`, `1.5px`), or **Fast** (`2.65`, `1.0px`) in the sidebar.
+            2. **Freeze Cursor (🛑 Stop Mouse):** Present an **Open Palm** (all 4 fingers extended). Freezes the cursor immediately and resets momentum.
+            3. **Left Click, Double-Click & Drag (👆 Left Click):** Pinch **Index + Thumb**.
+               - *Single Click (Default):* Fires **immediately on pinch** at the pre-pinch rollback point (`Enable Pinch-and-Hold Drag` OFF by default).
+               - *Double Click:* Two pinches `0.15s–0.90s` apart execute a native double-click.
+               - *Opt-in Click-and-Drag:* Enable **Pinch-and-Hold Drag (0.85s hold)** in the sidebar, then hold a pinch `> 0.85s` until `[DRAGGING]` appears.
+            4. **Right Click (✌️ Right Click):** Pinch **Middle + Thumb**.
+            5. **Scroll (📜 Scroll):** Raise **Index + Middle fingers** together and move vertically.
+            6. **Volume Control (🔊/🔉 Volume Up/Down):** Closed fist with thumb pointed up or down.
+            7. **Safety Controls:** Removing your hand auto-pauses (`PAUSED (NO HAND)`) and safely releases any active drag; press **`F8`** anytime to toggle OS mouse mute.
             """
         )
 
