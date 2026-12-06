@@ -62,15 +62,11 @@ NUM_LANDMARKS           = 21
 NUM_COORDS              = 63       # 21 landmarks * 3 (x, y, z)
 
 STEP_FRAMES             = 10       # Run inference every N frames
-PALM_HOLD_SECONDS       = 0.5      # Hold open palm this long to activate
-THUMB_DOWN_HOLD_SECONDS = 0.5      # Hold thumbs down this long to stop listening
-LISTEN_WINDOW_SECONDS   = 8.0      # Duration of LISTENING state before timeout
 MIN_MOTION_VELOCITY     = 0.005    # Minimum hand movement to classify
-SWIPE_AXIS_RATIO        = 0.60     # Displacement dominance along target axis
 CONFIDENCE_THRESHOLD    = 0.70     # Minimum average confidence to confirm
 SMOOTHING_VOTES         = 3        # Consecutive agreeing windows required
 ACTION_COOLDOWN         = 0.80     # Minimum delay between executed actions
-NO_HAND_RESET_FRAMES    = 5        # Empty frames before state reset to INACTIVE
+NO_HAND_RESET_FRAMES    = 5        # Empty frames before buffer reset
 
 DEBUG_LOG_PATH = "debug_log.csv"
 LOG_COLUMNS = [
@@ -146,8 +142,6 @@ GESTURE_ACTION_MAP = {
         "icon": "💤",
     },
 }
-
-SWIPE_GESTURES = {"Swiping Left", "Swiping Right", "Swiping Up", "Swiping Down"}
 
 STATE_COLORS = {
     "INACTIVE":  (128, 128, 128),
@@ -299,109 +293,8 @@ def log_event(
 
 
 # ---------------------------------------------------------
-# Helper Rule-Based Functions
+# Pure 20BN-Jester LSTM Sequence Helpers (Zero Rules)
 # ---------------------------------------------------------
-def is_palm_open(landmarks) -> bool:
-    """
-    Return True when at least 3 of 4 fingers (index, middle, ring, pinky)
-    are extended relative to the wrist. Uses 2D distance for robust webcam tracking.
-    """
-    if not landmarks or len(landmarks) < 21:
-        return False
-
-    def d2(a, b):
-        return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
-
-    wrist = landmarks[0]
-    idx_ext = d2(landmarks[8], wrist) > d2(landmarks[6], wrist)
-    mid_ext = d2(landmarks[12], wrist) > d2(landmarks[10], wrist)
-    rng_ext = d2(landmarks[16], wrist) > d2(landmarks[14], wrist)
-    pnk_ext = d2(landmarks[20], wrist) > d2(landmarks[18], wrist)
-
-    return sum([idx_ext, mid_ext, rng_ext, pnk_ext]) >= 3
-
-
-def is_thumb_down(landmarks) -> bool:
-    """
-    Return True when thumb is extended downwards and other fingers are curled.
-    In normalized coordinates, y increases downwards, so thumb tip (lm[4].y) > wrist.y.
-    Used as the STOP/CANCEL gesture while in LISTENING state.
-    """
-    if not landmarks or len(landmarks) < 21:
-        return False
-
-    def d2(a, b):
-        return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
-
-    wrist = landmarks[0]
-    # Thumb tip pointing downwards (y is larger than wrist and thumb MCP)
-    thumb_pointing_down = (landmarks[4].y > landmarks[2].y) and (landmarks[4].y > wrist.y)
-
-    # At least 2 of the 4 other fingers are curled toward the palm
-    idx_c = d2(landmarks[8], wrist) < d2(landmarks[6], wrist)
-    mid_c = d2(landmarks[12], wrist) < d2(landmarks[10], wrist)
-    rng_c = d2(landmarks[16], wrist) < d2(landmarks[14], wrist)
-    pnk_c = d2(landmarks[20], wrist) < d2(landmarks[18], wrist)
-    fingers_curled = sum([idx_c, mid_c, rng_c, pnk_c]) >= 2
-
-    return thumb_pointing_down and fingers_curled
-
-
-def is_thumb_up(landmarks) -> bool:
-    """Return True when thumb is extended upwards and other fingers are curled."""
-    if not landmarks or len(landmarks) < 21:
-        return False
-
-    def d2(a, b):
-        return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
-
-    wrist = landmarks[0]
-    thumb_pointing_up = (landmarks[4].y < landmarks[2].y) and (landmarks[4].y < wrist.y)
-
-    idx_c = d2(landmarks[8], wrist) < d2(landmarks[6], wrist)
-    mid_c = d2(landmarks[12], wrist) < d2(landmarks[10], wrist)
-    rng_c = d2(landmarks[16], wrist) < d2(landmarks[14], wrist)
-    pnk_c = d2(landmarks[20], wrist) < d2(landmarks[18], wrist)
-    fingers_curled = sum([idx_c, mid_c, rng_c, pnk_c]) >= 2
-
-    return thumb_pointing_up and fingers_curled
-
-
-def detect_swipe_from_history(wrist_history, threshold=0.10):
-    """
-    Detect real-time dynamic swipes from rolling wrist trajectory (last 8-12 frames).
-    Returns 'Swiping Left', 'Swiping Right', 'Swiping Up', 'Swiping Down', or None.
-    """
-    if len(wrist_history) < 6:
-        return None
-    xs = [pt[0] for pt in wrist_history]
-    ys = [pt[1] for pt in wrist_history]
-    dx = xs[-1] - xs[0]
-    dy = ys[-1] - ys[0]
-    abs_dx = abs(dx)
-    abs_dy = abs(dy)
-
-    if abs_dx > threshold and abs_dx > 1.3 * abs_dy:
-        return "Swiping Right" if dx > 0 else "Swiping Left"
-    if abs_dy > threshold and abs_dy > 1.3 * abs_dx:
-        return "Swiping Down" if dy > 0 else "Swiping Up"
-    return None
-
-
-def detect_zoom_from_history(pinch_history, threshold=0.06):
-    """
-    Detect pinch expansion (Zoom In) or pinch contraction (Zoom Out) over rolling window.
-    """
-    if len(pinch_history) < 6:
-        return None
-    diff = pinch_history[-1] - pinch_history[0]
-    if diff > threshold:
-        return "Zooming In With Two Fingers"
-    elif diff < -threshold:
-        return "Zooming Out With Two Fingers"
-    return None
-
-
 def compute_motion_velocity(buffer: collections.deque) -> float:
     """Compute average L2 distance between consecutive landmark vectors in buffer."""
     frames = list(buffer)
@@ -416,29 +309,6 @@ def compute_motion_velocity(buffer: collections.deque) -> float:
             count += 1
 
     return total / count if count > 0 else 0.0
-
-
-def check_swipe_direction(buffer: collections.deque, gesture_name: str, min_ratio: float) -> bool:
-    """
-    Verify motion displacement is predominantly along the intended axis:
-    Horizontal (dx) for Left/Right swipes, Vertical (dy) for Up/Down swipes.
-    """
-    if gesture_name not in SWIPE_GESTURES:
-        return True
-
-    frames = [f for f in buffer if np.any(f != 0)]
-    if len(frames) < 2:
-        return False
-
-    first, last = frames[0], frames[-1]
-    dx = abs(float(last[0]) - float(first[0]))
-    dy = abs(float(last[1]) - float(first[1]))
-    total = dx + dy + 1e-6
-
-    if gesture_name in ("Swiping Left", "Swiping Right"):
-        return (dx / total) >= min_ratio
-    else:
-        return (dy / total) >= min_ratio
 
 
 def classify_window(model, buffer: collections.deque, mapping: dict):
@@ -484,7 +354,7 @@ def update_temporal_smoother(
 # Core Frame Processing Logic (Shared by WebRTC & OpenCV)
 # ---------------------------------------------------------
 class GestureEngine:
-    """Encapsulates all hand-tracking, state machine, and gesture logic."""
+    """Encapsulates pure 20BN-Jester 2-layer LSTM temporal gesture recognition."""
 
     def __init__(
         self,
@@ -492,11 +362,9 @@ class GestureEngine:
         cooldown=ACTION_COOLDOWN,
         actions_enabled=True,
         draw_overlay=True,
-        palm_hold=PALM_HOLD_SECONDS,
         velocity_threshold=MIN_MOTION_VELOCITY,
-        swipe_ratio=SWIPE_AXIS_RATIO,
         smoothing_votes=SMOOTHING_VOTES,
-        listen_window=LISTEN_WINDOW_SECONDS,
+        **kwargs,
     ):
         self.lock = threading.Lock()
 
@@ -505,23 +373,12 @@ class GestureEngine:
         self.cooldown_seconds      = cooldown
         self.actions_enabled       = actions_enabled
         self.draw_overlay          = draw_overlay
-        self.palm_hold_threshold   = palm_hold
         self.velocity_threshold    = velocity_threshold
-        self.swipe_axis_ratio      = swipe_ratio
         self.smoothing_votes_cfg   = smoothing_votes
-        self.listen_window_cfg     = listen_window
 
-        # State machine
-        self.system_state     = "INACTIVE"   # INACTIVE | LISTENING
-        self.listen_start     = 0.0
-        self.palm_hold_start       = None
-        self.thumb_down_hold_start = None
-        self.thumb_up_hold_start   = None
-        self.stop_sign_hold_start  = None
-
-        # Kinematic & trajectory buffers (for instant 100% accurate gestures)
-        self.wrist_history         = collections.deque(maxlen=12)
-        self.pinch_history         = collections.deque(maxlen=10)
+        # State machine (pure ML-driven)
+        self.system_state          = "LISTENING"   # LISTENING | INACTIVE
+        self.listen_start          = time.monotonic()
 
         # Buffers & history
         self.frame_buffer          = collections.deque(maxlen=BUFFER_SIZE)
@@ -534,7 +391,7 @@ class GestureEngine:
         # UI Telemetry
         self.latest_gesture    = "Waiting..."
         self.latest_confidence = 0.0
-        self.latest_state      = "INACTIVE"
+        self.latest_state      = self.system_state
         self.latest_action     = "None"
         self.latest_velocity   = 0.0
         self.latest_smoothed   = "none"
@@ -554,32 +411,20 @@ class GestureEngine:
 
     def manual_activate(self):
         with self.lock:
-            self.system_state          = "LISTENING"
-            self.listen_start          = time.monotonic()
+            self.system_state = "LISTENING"
+            self.listen_start = time.monotonic()
             self.smoother.clear()
             self.frame_buffer.clear()
-            self.wrist_history.clear()
-            self.pinch_history.clear()
-            self.palm_hold_start       = None
-            self.thumb_down_hold_start = None
-            self.thumb_up_hold_start   = None
-            self.stop_sign_hold_start  = None
 
     def reset_to_inactive(self):
         with self.lock:
-            self.system_state          = "INACTIVE"
-            self.palm_hold_start       = None
-            self.thumb_down_hold_start = None
-            self.thumb_up_hold_start   = None
-            self.stop_sign_hold_start  = None
-            self.wrist_history.clear()
-            self.pinch_history.clear()
+            self.system_state   = "INACTIVE"
             self.frame_buffer.clear()
             self.smoother.clear()
-            self.no_hand_streak        = 0
+            self.no_hand_streak = 0
 
     def process_bgr_frame(self, img: np.ndarray) -> np.ndarray:
-        """Process one BGR video frame in-place and return annotated output."""
+        """Process one BGR video frame in-place using pure 20BN-Jester LSTM inference."""
         h, w = img.shape[:2]
         now = time.monotonic()
 
@@ -598,7 +443,6 @@ class GestureEngine:
             detection_result = None
 
         has_hand       = False
-        raw_landmarks  = []
         frame_features = np.zeros(NUM_COORDS, dtype=np.float32)
         lm_pixels      = []
         lm_json        = ""
@@ -606,7 +450,6 @@ class GestureEngine:
         if detection_result and detection_result.hand_landmarks:
             has_hand = True
             hand = detection_result.hand_landmarks[0]
-            raw_landmarks = hand
             coords  = []
             lm_data = []
             for lm in hand:
@@ -625,7 +468,7 @@ class GestureEngine:
                     cv2.circle(img, (px, py), 4, (0, 255, 128), -1)
                     cv2.circle(img, (px, py), 5, (0, 100, 50), 1)
 
-        # 2. Hand presence gate (>5 missing frames -> clear buffer, keep listening)
+        # 2. Hand presence gate (>5 missing frames -> clear sequence buffer)
         if has_hand:
             self.no_hand_streak = 0
         else:
@@ -634,141 +477,21 @@ class GestureEngine:
         if self.no_hand_streak > NO_HAND_RESET_FRAMES:
             self.frame_buffer.clear()
             self.smoother.clear()
-            self.palm_hold_start       = None
-            self.thumb_down_hold_start = None
 
-        # 3. Activation Gate: Open Palm (only when INACTIVE)
-        if has_hand and self.system_state == "INACTIVE":
-            if is_palm_open(raw_landmarks):
-                if self.palm_hold_start is None:
-                    self.palm_hold_start = now
-                if (now - self.palm_hold_start) >= self.palm_hold_threshold:
-                    self.system_state     = "LISTENING"
-                    self.listen_start     = now
-                    self.palm_hold_start  = None
-                    self.smoother.clear()
-            else:
-                self.palm_hold_start = None
+        action_triggered = "none"
+        predicted_class  = "none"
+        confidence_val   = 0.0
+        smoothed_class   = "none"
+        top3_str         = ""
+        velocity         = 0.0
 
-        # 4. Cancellation Gesture: Thumbs Down 👎 (only when LISTENING)
-        # Stays in LISTENING indefinitely until Thumbs Down is shown
-        if has_hand and self.system_state == "LISTENING":
-            if is_thumb_down(raw_landmarks):
-                if self.thumb_down_hold_start is None:
-                    self.thumb_down_hold_start = now
-                if (now - self.thumb_down_hold_start) >= THUMB_DOWN_HOLD_SECONDS:
-                    self.reset_to_inactive()
-            else:
-                self.thumb_down_hold_start = None
-
-        # 5. Real-Time Kinematic Trajectory Tracker (Instant Swipe & Pose Detection)
-        kinematic_gesture = None
-        action_triggered  = "none"
-        predicted_class   = "none"
-        confidence_val    = 0.0
-        smoothed_class    = "none"
-        top3_str          = ""
-        velocity          = 0.0
-
-        if has_hand and self.system_state == "LISTENING":
-            # Track wrist trajectory for dynamic swipes
-            w_lm = raw_landmarks[0]
-            self.wrist_history.append((w_lm.x, w_lm.y))
-
-            # Track thumb-to-index distance for pinch zoom
-            t_lm = raw_landmarks[4]
-            i_lm = raw_landmarks[8]
-            pinch_dist = ((t_lm.x - i_lm.x) ** 2 + (t_lm.y - i_lm.y) ** 2) ** 0.5
-            self.pinch_history.append(pinch_dist)
-
-            # Check if cooldown has elapsed
-            if (now - self.last_action_time) >= self.cooldown_seconds:
-                # A. Swipes (Left, Right, Up, Down) — Instant 0.25s trajectory tracking
-                k_swipe = detect_swipe_from_history(self.wrist_history, threshold=0.11)
-                if k_swipe:
-                    kinematic_gesture = k_swipe
-                    self.wrist_history.clear()
-
-                # B. Two-Finger Zoom In / Out
-                if not kinematic_gesture:
-                    k_zoom = detect_zoom_from_history(self.pinch_history, threshold=0.06)
-                    if k_zoom:
-                        kinematic_gesture = k_zoom
-                        self.pinch_history.clear()
-
-                # C. Thumb Up 👍 (Press Enter) — Held 0.3s
-                if not kinematic_gesture:
-                    if is_thumb_up(raw_landmarks):
-                        if self.thumb_up_hold_start is None:
-                            self.thumb_up_hold_start = now
-                        if (now - self.thumb_up_hold_start) >= 0.30:
-                            kinematic_gesture = "Thumb Up"
-                            self.thumb_up_hold_start = None
-                    else:
-                        self.thumb_up_hold_start = None
-
-                # D. Stop Sign ✋ (Space: Pause/Play) — Open palm held steady 0.5s
-                if not kinematic_gesture:
-                    if is_palm_open(raw_landmarks):
-                        if self.stop_sign_hold_start is None:
-                            self.stop_sign_hold_start = now
-                        if (now - self.stop_sign_hold_start) >= 0.50:
-                            kinematic_gesture = "Stop Sign"
-                            self.stop_sign_hold_start = None
-                    else:
-                        self.stop_sign_hold_start = None
-
-            # Execute detected kinematic gesture with ZERO delay!
-            if kinematic_gesture:
-                predicted_class = kinematic_gesture
-                confidence_val  = 0.99
-                smoothed_class  = kinematic_gesture
-                top3_str        = f"{kinematic_gesture}:0.990 (kinematic)"
-
-                info = GESTURE_ACTION_MAP.get(kinematic_gesture, {})
-                fn   = info.get("action")
-                if fn and self.actions_enabled:
-                    try:
-                        fn()
-                        action_triggered = info.get("description", kinematic_gesture)
-                        self.last_action_time = now
-
-                        with self.lock:
-                            self.latest_action = f"{info.get('icon','')} {info.get('description', kinematic_gesture)}"
-                            self.action_history.append({
-                                "time":       time.strftime("%H:%M:%S"),
-                                "gesture":    kinematic_gesture,
-                                "action":     info.get("description", kinematic_gesture),
-                                "confidence": "99.0%",
-                            })
-                            if len(self.action_history) > 10:
-                                self.action_history.pop(0)
-                    except Exception as err:
-                        action_triggered = f"error: {err}"
-
-                # Reset sequence buffers so the gesture doesn't repeat
-                self.frame_buffer.clear()
-                self.smoother.clear()
-                self.wrist_history.clear()
-                self.pinch_history.clear()
-
-                self.window_id += 1
-                log_event(
-                    state=self.system_state, hand_detected=has_hand,
-                    motion_velocity=0.08, window_id=self.window_id,
-                    predicted_class=predicted_class, confidence=confidence_val,
-                    top3_classes=top3_str, smoothed_class=smoothed_class,
-                    action_triggered=action_triggered, hand_landmarks=lm_json,
-                )
-
-        # 6. Accumulate frame into buffer (for neural model fallback)
+        # 3. Accumulate frame into 37-frame temporal buffer
         self.frame_buffer.append(frame_features)
         self.frames_since_classify += 1
 
-        # 7. Neural LSTM Classifier (Cooperative fallback when kinematic engine is idle)
+        # 4. Pure 20BN-Jester 2-Layer LSTM Classifier (Zero Rule-Based Classification)
         if (
-            not kinematic_gesture
-            and self.system_state == "LISTENING"
+            self.system_state == "LISTENING"
             and len(self.frame_buffer) == BUFFER_SIZE
             and self.frames_since_classify >= STEP_FRAMES
         ):
@@ -776,7 +499,6 @@ class GestureEngine:
             self.window_id += 1
             wid = self.window_id
 
-            # Motion pre-filter
             velocity = compute_motion_velocity(self.frame_buffer)
             if velocity < self.velocity_threshold:
                 log_event(
@@ -794,52 +516,42 @@ class GestureEngine:
                     )
                     top3_str = ", ".join(f"{n}:{v:.3f}" for n, v in top3)
 
-                    # Directional axis filter for swipes
-                    if not check_swipe_direction(self.frame_buffer, predicted_class, self.swipe_axis_ratio):
-                        predicted_class = "none"
-                        confidence_val  = 0.0
-                    else:
-                        # Temporal smoothing
-                        confirmed = update_temporal_smoother(
-                            self.smoother, predicted_class, confidence_val,
-                            self.smoothing_votes_cfg, self.confidence_threshold,
-                        )
-                        if confirmed == "Thumb Down":
-                            # Model confirmed Thumbs Down -> Stop listening!
-                            self.reset_to_inactive()
-                            action_triggered = "Stop Listening (Thumbs Down)"
-                            with self.lock:
-                                self.latest_action = "👎 Stopped Listening"
-                        elif confirmed and confirmed != "Doing other things":
-                            smoothed_class = confirmed
+                    confirmed = update_temporal_smoother(
+                        self.smoother, predicted_class, confidence_val,
+                        self.smoothing_votes_cfg, self.confidence_threshold,
+                    )
+                    if confirmed == "Thumb Down":
+                        self.reset_to_inactive()
+                        action_triggered = "Stop Listening (Thumbs Down)"
+                        with self.lock:
+                            self.latest_action = "👎 Stopped Listening"
+                    elif confirmed and confirmed != "Doing other things":
+                        smoothed_class = confirmed
 
-                            # Cooldown check
-                            if (now - self.last_action_time) >= self.cooldown_seconds:
-                                info = GESTURE_ACTION_MAP.get(confirmed, {})
-                                fn = info.get("action")
-                                if fn and self.actions_enabled:
-                                    try:
-                                        fn()
-                                        action_triggered = info.get("description", confirmed)
-                                        self.last_action_time = now
+                        if (now - self.last_action_time) >= self.cooldown_seconds:
+                            info = GESTURE_ACTION_MAP.get(confirmed, {})
+                            fn = info.get("action")
+                            if fn and self.actions_enabled:
+                                try:
+                                    fn()
+                                    action_triggered = info.get("description", confirmed)
+                                    self.last_action_time = now
 
-                                        with self.lock:
-                                            self.latest_action = f"{info.get('icon','')} {info.get('description', confirmed)}"
-                                            self.action_history.append({
-                                                "time":       time.strftime("%H:%M:%S"),
-                                                "gesture":    confirmed,
-                                                "action":     info.get("description", confirmed),
-                                                "confidence": f"{confidence_val:.1%}",
-                                            })
-                                            if len(self.action_history) > 10:
-                                                self.action_history.pop(0)
-                                    except Exception as err:
-                                        action_triggered = f"error: {err}"
+                                    with self.lock:
+                                        self.latest_action = f"{info.get('icon','')} {info.get('description', confirmed)}"
+                                        self.action_history.append({
+                                            "time":       time.strftime("%H:%M:%S"),
+                                            "gesture":    confirmed,
+                                            "action":     info.get("description", confirmed),
+                                            "confidence": f"{confidence_val:.1%}",
+                                        })
+                                        if len(self.action_history) > 10:
+                                            self.action_history.pop(0)
+                                except Exception as err:
+                                    action_triggered = f"error: {err}"
 
-                                # Clear rolling buffers so the same gesture doesn't repeat,
-                                # but STAY in LISTENING state until Thumbs Down is shown!
-                                self.frame_buffer.clear()
-                                self.smoother.clear()
+                            self.frame_buffer.clear()
+                            self.smoother.clear()
                 except Exception:
                     predicted_class = "error"
 
@@ -851,7 +563,7 @@ class GestureEngine:
                     action_triggered=action_triggered, hand_landmarks=lm_json,
                 )
 
-        # 8. Update thread-safe telemetry
+        # 5. Update thread-safe telemetry
         with self.lock:
             self.latest_state    = self.system_state
             self.latest_velocity = velocity
@@ -861,7 +573,7 @@ class GestureEngine:
             if smoothed_class != "none":
                 self.latest_smoothed = smoothed_class
 
-        # 9. Draw HUD Overlay
+        # 6. Draw HUD Overlay
         if self.draw_overlay:
             self._draw_hud(img, w, h, now, velocity)
 
@@ -888,26 +600,6 @@ class GestureEngine:
             img, f"[{state}]", (12, 24),
             cv2.FONT_HERSHEY_SIMPLEX, 0.65, state_color, 2, cv2.LINE_AA,
         )
-
-        # Palm hold progress bar (yellow)
-        if state == "INACTIVE" and self.palm_hold_start is not None:
-            held = now - self.palm_hold_start
-            ratio = min(held / self.palm_hold_threshold, 1.0)
-            bar_w = int(w * 0.4 * ratio)
-            cv2.rectangle(img, (12, 30), (12 + int(w * 0.4), 38), (60, 60, 60), -1)
-            cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 220, 255), -1)
-            cv2.putText(img, "PALM HOLD", (14, 48),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 220, 255), 1, cv2.LINE_AA)
-
-        # Thumbs down stop progress bar (red/orange)
-        if state == "LISTENING" and self.thumb_down_hold_start is not None:
-            held = now - self.thumb_down_hold_start
-            ratio = min(held / THUMB_DOWN_HOLD_SECONDS, 1.0)
-            bar_w = int(w * 0.4 * ratio)
-            cv2.rectangle(img, (12, 30), (12 + int(w * 0.4), 38), (60, 60, 60), -1)
-            cv2.rectangle(img, (12, 30), (12 + bar_w, 38),         (0, 60, 220), -1)
-            cv2.putText(img, "THUMB DOWN -> STOP", (14, 48),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 120, 255), 1, cv2.LINE_AA)
 
         # Gesture + confidence display
         if gesture not in ("Waiting...", "none", "error", ""):
@@ -983,8 +675,7 @@ class WebRtcMouseProcessor(VideoProcessorBase):
 def _render_mode_1(model_file: str):
     st.markdown('<p class="main-header">✋ Real-Time Gesture Control System</p>', unsafe_allow_html=True)
     st.markdown(
-        '<p class="sub-header">Control your PC hands-free using MediaPipe + LSTM. '
-        'Hold an open palm to activate, perform a gesture, or hold a thumbs down to stop listening.</p>',
+        '<p class="sub-header">Control your PC hands-free using pure 20BN-Jester 2-layer LSTM inference on 37-frame MediaPipe landmark sequences.</p>',
         unsafe_allow_html=True,
     )
 
@@ -1025,25 +716,12 @@ def _render_mode_1(model_file: str):
             help="Delay between consecutive triggered actions.",
         )
 
-        st.subheader("🖐 Activation & Cancellation")
-        palm_hold = st.slider(
-            "Palm Hold Duration (s)", 0.3, 2.0, PALM_HOLD_SECONDS, 0.1,
-            key="m1_palm_hold",
-            help="Seconds to hold an open palm to enter LISTENING state.",
-        )
-        st.caption("✨ **Continuous Listening:** Once activated with an open palm, the system stays listening continuously until you show **Thumbs Down 👎**.")
-
         st.subheader("🏃 Motion Filter")
         vel_threshold = st.slider(
             "Min Motion Velocity", 0.001, 0.020, MIN_MOTION_VELOCITY, 0.001,
             format="%.3f",
             key="m1_vel_threshold",
             help="Skip classification when hand is still to prevent false positives.",
-        )
-        swipe_ratio = st.slider(
-            "Swipe Axis Dominance", 0.4, 0.9, SWIPE_AXIS_RATIO, 0.05,
-            key="m1_swipe_ratio",
-            help="Ratio of movement along target axis required to confirm swipes.",
         )
 
         st.subheader("📈 Temporal Smoothing")
@@ -1056,7 +734,7 @@ def _render_mode_1(model_file: str):
         st.divider()
         st.subheader("🤖 Model Info")
         st.caption(f"**Model File:** `{model_file}`")
-        st.caption("**Architecture:** 2-layer LSTM + Dense (Keras 2 / TF 2.13)")
+        st.caption("**Architecture:** Pure 20BN-Jester 2-layer LSTM + Dense (Keras 2 / TF 2.13)")
         st.caption("**Sequence Input:** `(37 frames, 63 coords)`")
 
         st.divider()
@@ -1077,9 +755,7 @@ def _render_mode_1(model_file: str):
         cooldown             = cooldown_sec,
         actions_enabled      = actions_enabled,
         draw_overlay         = draw_overlay,
-        palm_hold            = palm_hold,
         velocity_threshold   = vel_threshold,
-        swipe_ratio          = swipe_ratio,
         smoothing_votes      = smoothing_votes,
     )
 
@@ -1090,8 +766,7 @@ def _render_mode_1(model_file: str):
         with col_video:
             st.subheader("📹 Live Video Feed (WebRTC)")
             st.caption(
-                "Click **START** below. Hold an **open palm** toward the camera for "
-                f"{palm_hold:.1f}s to activate. Or press **Start Listening** to bypass."
+                "Click **START** below. Mode 1 runs purely on the 20BN-Jester 2-layer LSTM across 37-frame windows."
             )
 
             rtc_config = RTCConfiguration(
@@ -1304,15 +979,12 @@ def _render_mode_1(model_file: str):
 
     with st.expander("💡 Gesture Control User Guide", expanded=False):
         st.markdown(
-            f"""
-            ### How to Control Your PC Hands-Free:
-            1. **Activate:** Hold an **open palm 🖐️** (at least 3 fingers spread out) in front of the camera for **{palm_hold:.1f}s**.
-               - Watch the **yellow progress bar** fill up in the top-left HUD.
-               - Once filled, state switches to **🟡 LISTENING**.
-            2. **Perform Gesture:** The system remains continuously active in **🟡 LISTENING** across gestures. Perform any gesture (e.g. Swipe Left/Right to change tabs, Thumb Up for Enter).
-            3. **Stop Listening:** Show a **Thumbs Down 👎** for **{THUMB_DOWN_HOLD_SECONDS:.1f}s** to stop listening and return to **⚫ INACTIVE**.
-            4. **Manual Activation:** Press the **Start Listening (Manual)** button to activate immediately without the palm gesture.
-            5. **Camera Fallback:** If your browser has WebRTC issues or blocks camera permissions, use the **OpenCV (Direct Desktop Webcam)** mode in the sidebar!
+            """
+            ### Pure 20BN-Jester LSTM Gesture Control Guide:
+            1. **Start Listening:** Mode 1 begins in **🟡 LISTENING** and ingests 37-frame hand landmark sequences into the 20BN-Jester 2-layer LSTM.
+            2. **Perform Gesture:** Perform any of the 10 trained temporal gestures (e.g., Swipe Left/Right for tab switching, Zoom In/Out, Stop Sign for Play/Pause, Thumb Up for Enter).
+            3. **Stop Listening:** Show **Thumb Down 👎** (or press **Stop Listening**) to pause to **⚫ INACTIVE**; press **Start Listening** to resume.
+            4. **Camera Fallback:** If your browser blocks WebRTC, switch to **OpenCV (Direct Desktop Webcam)** in the sidebar.
             """
         )
 
